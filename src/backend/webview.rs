@@ -1,5 +1,6 @@
 use muda::{Menu, PredefinedMenuItem, Submenu};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
@@ -188,6 +189,15 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let current_doc = Arc::new(Mutex::new(canonical_file.clone()));
     let nav_doc = Arc::clone(&current_doc);
 
+    // WebView2 implements `NavigateToString` — what wry uses for both
+    // `with_html` and `load_html` — as a navigation to a
+    // `data:text/html;charset=utf-8;base64,…` URL, which the handler below
+    // refuses as untrusted. Without this one-shot flag the initial page would
+    // be cancelled and the window would stay blank on Windows. It starts armed
+    // for the first load and is re-armed before every `load_html` mdr performs.
+    let internal_page_load = Arc::new(AtomicBool::new(cfg!(target_os = "windows")));
+    let page_load_for_nav = Arc::clone(&internal_page_load);
+
     // Create a native Edit menu so that Cmd+C/Ctrl+C/V/X/A work on all platforms
     let menu = Menu::new();
     // On macOS the first submenu is the application menu; it gives Cmd+Q and
@@ -264,7 +274,15 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let doc = nav_doc
             .lock()
             .map_or_else(|_| PathBuf::new(), |d| d.clone());
-        match navigation_decision(&url, &doc) {
+        // Check the URL first: an `about:blank` navigation the engine emits
+        // before the page must not spend the exemption meant for the page.
+        let decision =
+            if is_engine_page_load(&url) && page_load_for_nav.swap(false, Ordering::SeqCst) {
+                NavDecision::Allow
+            } else {
+                navigation_decision(&url, &doc)
+            };
+        match decision {
             NavDecision::Allow => true,
             NavDecision::Anchor(anchor) => {
                 let _ = nav_proxy.send_event(UserEvent::ScrollToAnchor(anchor));
@@ -374,6 +392,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                         let new_base = first
                             .parent()
                             .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
+                        arm_internal_page_load(&internal_page_load);
                         let _ = webview.load_html(&page);
                         base_dir = new_base;
                         watched_file.clone_from(&first);
@@ -401,6 +420,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     let new_base = first
                         .parent()
                         .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
+                    arm_internal_page_load(&internal_page_load);
                     let _ = webview.load_html(&page);
                     base_dir = new_base;
                     watched_file.clone_from(&first);
@@ -1584,6 +1604,23 @@ fn has_scheme(url: &str) -> bool {
 /// Decide what to do with a navigation request, given the document on screen.
 fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
     crate::core::links::navigation_decision(url, current_doc)
+}
+
+/// Whether `url` is the engine loading HTML mdr handed it. WebView2 reports
+/// `NavigateToString` as a `data:text/html` navigation; only a load mdr asked
+/// for may pass that gate, which the one-shot flag records.
+fn is_engine_page_load(url: &str) -> bool {
+    url.starts_with("data:text/html;charset=utf-8")
+}
+
+/// Arm the one-shot exemption for the page mdr is about to load. Only Windows
+/// needs it: WebView2 implements `NavigateToString` as a data-URL navigation,
+/// while WebKit replaces the markup without a navigation this policy sees.
+fn arm_internal_page_load(flag: &AtomicBool) {
+    #[cfg(target_os = "windows")]
+    flag.store(true, Ordering::SeqCst);
+    #[cfg(not(target_os = "windows"))]
+    let _ = flag;
 }
 
 fn open_in_system_browser(url: &str) {
@@ -3443,6 +3480,19 @@ mod tests {
         let doc = Path::new("/docs/page.md");
         assert_eq!(navigation_decision("about:blank", doc), NavDecision::Allow);
         assert_eq!(navigation_decision("", doc), NavDecision::Allow);
+    }
+
+    #[test]
+    fn only_the_engines_own_html_load_counts_as_the_page() {
+        // WebView2 loads `with_html`/`load_html` as this base64 data URL; the
+        // window is blank without recognising it.
+        assert!(is_engine_page_load(
+            "data:text/html;charset=utf-8;base64,PCFET0NUWVBFIGh0bWw+"
+        ));
+        // Anything a document could navigate to on its own stays out.
+        assert!(!is_engine_page_load("data:text/html,<h1>hi</h1>"));
+        assert!(!is_engine_page_load("https://example.com/"));
+        assert!(!is_engine_page_load("about:blank"));
     }
 
     #[test]

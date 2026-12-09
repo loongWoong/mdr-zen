@@ -74,6 +74,8 @@ open dist/行间.app
 cargo run --release -- --backend web --export html ../MCP.md > /tmp/mcp.html
 ```
 
+不带参数运行（例如在资源管理器里双击 `mdr.exe`）会弹出文件选择框；取消对话框后，会打开随程序放置的 `demo/reading.md`（与 exe 同级，或 `target/<profile>` 往上两级的仓库根目录）；两者都不存在时安静退出。
+
 默认只编译 `webview-backend`。需要另外两个后端时：
 
 ```bash

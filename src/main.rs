@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
     about = "Lightweight Markdown viewer with live reload"
 )]
 struct Cli {
-    /// Markdown file or folder to render (use '-' or pipe via stdin)
+    /// Markdown file or folder to render (omit it to pick one; '-' or a pipe reads stdin)
     file: Option<PathBuf>,
 
     // Declared in alphabetical order, which is the order clap prints them in;
@@ -298,6 +298,86 @@ fn read_stdin_to_tmpfile() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Ask the desktop for a Markdown document. `None` when the dialog is dismissed
+/// or cannot be shown; the caller then falls back to the demo.
+fn pick_markdown_document() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("打开 Markdown 文档")
+        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
+        .pick_file()
+}
+
+/// `demo/reading.md` under the first directory of `dirs` that holds one.
+fn demo_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join("demo").join("reading.md"))
+        .find(|path| path.is_file())
+}
+
+/// The demo document to open when no document was picked. A packaged app keeps
+/// `demo/` beside the binary; a build run out of `target/<profile>` finds the
+/// checkout's copy two directories up. Opening it keeps a bare double-click
+/// (with the picker dismissed) from ending on nothing, the way the macOS
+/// launcher passes the demo by default.
+fn bundled_demo_document() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        // The executable's directory through its grandparent: `target/release`,
+        // `target`, then the repository root where `demo/` lives.
+        let mut dir = exe.parent();
+        for _ in 0..3 {
+            let Some(current) = dir else { break };
+            dirs.push(current.to_path_buf());
+            dir = current.parent();
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    demo_in(&dirs)
+}
+
+/// Windows gives a double-clicked console program a console window of its own.
+/// Once the document is chosen interactively there is nothing left to print,
+/// and that black window would sit behind the reader for the whole session —
+/// detach from it so Windows closes it. A terminal the user is already working
+/// in is left alone: its console has the shell attached as well, so
+/// `GetConsoleProcessList` reports more than this process.
+#[cfg(windows)]
+fn release_own_console() {
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+    }
+
+    // Four entries is plenty: one attached process is the interesting case, and
+    // a larger count only means "not ours alone".
+    let mut pids = [0_u32; 4];
+    // SAFETY: `pids` is writable for `pids.len()` entries. Both calls take a
+    // plain buffer or no argument, and neither outlives these statements.
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    if attached == 1 {
+        // SAFETY: the process is attached to a console it does not share, so
+        // detaching only closes that window; later writes to the console are
+        // ignored by Windows rather than undefined.
+        unsafe {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn release_own_console() {}
+
+/// The usage error for a run that has no document to open.
+fn missing_document() -> i32 {
+    eprintln!("Error: missing required argument <FILE>");
+    eprintln!("Usage: mdr <FILE> [OPTIONS]");
+    eprintln!("       cat file.md | mdr [OPTIONS]");
+    eprintln!("Try 'mdr --help' for more information.");
+    1
+}
+
 fn main() {
     let mut tmp_file: Option<PathBuf> = None;
     let code = run(&mut tmp_file);
@@ -429,15 +509,31 @@ fn run(tmp_file: &mut Option<PathBuf>) -> i32 {
         }
         None => {
             if io::stdin().is_terminal() {
-                eprintln!("Error: missing required argument <FILE>");
-                eprintln!("Usage: mdr <FILE> [OPTIONS]");
-                eprintln!("       cat file.md | mdr [OPTIONS]");
-                eprintln!("Try 'mdr --help' for more information.");
-                return 1;
-            }
-            match from_stdin(tmp_file) {
-                Ok(path) => path,
-                Err(code) => return code,
+                // `--export` is scripted usage: without a document it stays the
+                // error it was rather than putting a dialog in front of a
+                // pipeline.
+                if cli.export.is_some() {
+                    return missing_document();
+                }
+                // A double-click has no argument to open and nothing on stdin:
+                // let the desktop pick a document. Dismissing the dialog opens
+                // the bundled demo, so the reader does not end on nothing.
+                release_own_console();
+                if let Some(picked) = pick_markdown_document() {
+                    crate::vlog!("opening picked document: {}", picked.display());
+                    picked
+                } else if let Some(demo) = bundled_demo_document() {
+                    crate::vlog!("no document picked; opening {}", demo.display());
+                    demo
+                } else {
+                    eprintln!("mdr: no document selected");
+                    return 0;
+                }
+            } else {
+                match from_stdin(tmp_file) {
+                    Ok(path) => path,
+                    Err(code) => return code,
+                }
             }
         }
     };
@@ -750,6 +846,36 @@ mod tests {
         assert!(fresh.exists(), "recent stdin temp files must be kept");
         assert!(unrelated.exists(), "other files must never be touched");
         assert!(other_ext.exists(), "other files must never be touched");
+    }
+
+    #[test]
+    fn demo_document_is_only_found_where_it_exists() {
+        let base = tempfile::tempdir().unwrap();
+        let demo_dir = base.path().join("demo");
+        std::fs::create_dir_all(&demo_dir).unwrap();
+        let demo = demo_dir.join("reading.md");
+        std::fs::write(&demo, "# demo\n").unwrap();
+
+        assert_eq!(demo_in(&[base.path().to_path_buf()]), Some(demo));
+        assert_eq!(
+            demo_in(&[base.path().join("missing")]),
+            None,
+            "a directory without demo/reading.md must not report one"
+        );
+    }
+
+    #[test]
+    fn demo_document_lookup_prefers_the_first_directory() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for dir in [first.path(), second.path()] {
+            std::fs::create_dir_all(dir.join("demo")).unwrap();
+            std::fs::write(dir.join("demo").join("reading.md"), "# demo\n").unwrap();
+        }
+        assert_eq!(
+            demo_in(&[first.path().to_path_buf(), second.path().to_path_buf()]),
+            Some(first.path().join("demo").join("reading.md"))
+        );
     }
 
     #[test]

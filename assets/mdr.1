@@ -21,9 +21,15 @@ current environment.
 .PP
 If
 .I FILE
-is omitted or is
-.BR - ,
-the document is read from standard input.
+is omitted and standard input is a terminal, a file picker is opened; when the
+dialog is dismissed, the bundled
+.I demo/reading.md
+is opened if one is found beside the executable. Otherwise the document is read
+from standard input; a
+.I FILE
+of
+.B -
+also reads standard input.
 .SH OPTIONS
 .TP
 .BR \-b ", " \-\-backend " " \fIBACKEND\fR
