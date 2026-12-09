@@ -82,7 +82,7 @@ cargo run --release --features egui-backend,tui-backend -- --backend gui demo/re
 
 ## macOS 应用
 
-`dist/行间.app` 是已打包的 macOS 应用（Apple Silicon，版本 0.9.0）。直接打开会进入演示文档；也可以通过 Finder 的「打开方式」或：
+`dist/行间.app` 是已打包的 macOS 应用（Apple Silicon，版本 0.9.0）；可直接分发的是 `dist/行间-0.9.0-macos-arm64.zip`。直接打开会进入演示文档；也可以通过 Finder 的「打开方式」或：
 
 ```bash
 # 打开应用（演示文档）
