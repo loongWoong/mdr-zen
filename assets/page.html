@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html{{THEME_ATTR}}>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; connect-src {{CONNECT_SRC}}; form-action 'none'; base-uri 'none';">
+<meta name="color-scheme" content="light dark">
+<title>{{PAGE_TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<aside class="sidebar" id="sidebar">
+  <div class="sidebar-top">
+    <a class="brand" href="#top" aria-label="回到文档开头">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5c2.6-1.2 5.1-.9 8.5 1 3.4-1.9 5.9-2.2 8.5-1v13c-2.6-1.2-5.1-.9-8.5 1-3.4-1.9-5.9-2.2-8.5-1z"/><path d="M12 6.5v12"/></svg>
+      </span>
+      <span class="brand-copy">
+        <span class="brand-name">行间</span>
+        <span class="brand-en">MARGIN</span>
+      </span>
+    </a>
+    <button type="button" class="icon-btn sidebar-close" id="sidebarClose" title="收起目录" aria-label="收起目录">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+    </button>
+  </div>
+
+  <div class="doc-card">
+    <div class="doc-card-top">
+      <span class="doc-badge">MD</span>
+      <span class="doc-file" id="sidebarFile">{{FILE_NAME}}</span>
+    </div>
+    <div class="doc-path" id="sidebarPath" title="{{PATH}}">{{DIR}}</div>
+  </div>
+
+  <div class="outline-head">
+    <span class="outline-title">目录</span>
+    <span class="outline-count" id="outlineCount">{{TOC_COUNT}}</span>
+  </div>
+  <label class="outline-filter" for="outlineFilter">
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="M12.5 12.5L17 17"/></svg>
+    <input id="outlineFilter" type="search" placeholder="筛选标题" autocomplete="off" spellcheck="false" aria-label="筛选标题">
+    <kbd>/</kbd>
+  </label>
+
+  <nav class="outline" aria-label="文档目录">
+    <a class="outline-top" id="outlineTop" href="#top">
+      <span class="outline-top-icon" aria-hidden="true">↑</span>
+      <span>回到开头</span>
+      <span class="outline-top-label">TOP</span>
+    </a>
+    <ul id="tocList">{{TOC}}</ul>
+    <p class="outline-empty" id="outlineEmpty" hidden>没有匹配的标题</p>
+  </nav>
+
+  <div class="sidebar-foot">
+    <div class="progress-row"><span>阅读进度</span><span id="progressLabel">0%</span></div>
+    <div class="progress-track"><span id="progressFill"></span></div>
+    <div class="foot-hint"><kbd>?</kbd><span>快捷键</span><i></i><kbd>⌘B</kbd><span>收起</span></div>
+  </div>
+</aside>
+<div class="sidebar-scrim" id="sidebarScrim"></div>
+
+<div class="main">
+  <header class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="icon-btn sidebar-toggle" id="sidebarToggle" title="显示或隐藏目录 (Ctrl/Cmd + B)" aria-label="显示或隐藏目录">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </button>
+      <div class="crumb"><span class="crumb-file" id="crumbFile">{{FILE_NAME}}</span><span class="crumb-sep">/</span><span class="crumb-mode">阅读模式</span></div>
+    </div>
+    <div class="topbar-right">
+      <span class="top-readout" id="topReadout">{{CHARS}} 字符 · 约 {{MINUTES}} 分钟</span>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <button type="button" class="icon-btn" id="searchBtn" title="搜索 (Ctrl/Cmd + F)" aria-label="搜索">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5"/><path d="M12.5 12.5L17 17"/></svg>
+      </button>
+      <button type="button" class="icon-btn theme-btn" id="themeBtn" title="切换深浅色 (t)" aria-label="切换深浅色">
+        <svg class="icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.2v1.6M10 16.2v1.6M2.2 10h1.6M16.2 10h1.6M4.5 4.5l1.1 1.1M14.4 14.4l1.1 1.1M15.5 4.5l-1.1 1.1M5.6 14.4l-1.1 1.1"/></svg>
+        <svg class="icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.4 12.6A7 7 0 0 1 7.4 3.6a7 7 0 1 0 9 9z"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="focusBtn" title="专注模式 (f)" aria-label="专注模式">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4"/></svg>
+      </button>
+      <button type="button" class="icon-btn help-btn" id="helpBtn" title="键盘快捷键 (?)" aria-label="键盘快捷键">?</button>
+    </div>
+  </header>
+
+  <main class="content" id="content">
+{{CONTENT}}
+  </main>
+</div>
+
+<div class="search-bar" id="searchBar" style="display:none;">
+  <div class="search-main">
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="M12.5 12.5L17 17"/></svg>
+    <input type="text" id="searchInput" placeholder="在文档中查找…" autocomplete="off" spellcheck="false">
+    <span class="search-info" id="searchInfo">0/0</span>
+  </div>
+  <div class="search-actions">
+    <button type="button" onclick="searchNav(-1)" title="上一个" aria-label="上一个">&uarr;</button>
+    <button type="button" onclick="searchNav(1)" title="下一个" aria-label="下一个">&darr;</button>
+    <button type="button" class="close-btn" onclick="closeSearch()">Esc</button>
+  </div>
+</div>
+
+<div id="expand-overlay" aria-hidden="true">
+  <div class="expand-bar"><span id="expandLabel">预览</span><button type="button" class="expand-close" id="expandClose">关闭 · Esc</button></div>
+  <div id="expand-content"></div>
+</div>
+
+{{SHORTCUTS_HELP}}
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>window.__MDR_PAGE__ = {{META_JSON}};</script>
+{{HIGHLIGHT_SCRIPT}}
+{{MERMAID_SCRIPT}}
+<script>{{READER_JS}}</script>
+<script>{{KEYBOARD_JS}}</script>
+</body>
+</html>
