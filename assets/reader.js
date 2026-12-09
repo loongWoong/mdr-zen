@@ -17,6 +17,7 @@
     window.clearTimeout(toast._timer);
     toast._timer = window.setTimeout(function () { node.classList.remove("is-visible"); }, 1600);
   }
+  window.mdrNotify = toast;
 
   /* ---------------------------------------------------------------- meta */
   function updateMeta(meta) {
@@ -31,6 +32,132 @@
     if (path) { path.textContent = meta.dir; path.title = meta.path; }
     if (readout) readout.textContent = meta.charsLabel + " · " + meta.readLabel;
     doc.title = meta.title + " · 行间";
+    renderFileList(meta);
+  }
+
+  /* ------------------------------------------------------------- sidebar */
+  var sidebarView = "outline";
+
+  function post(message) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(message);
+      return true;
+    }
+    toast("此操作只在行间窗口内可用");
+    return false;
+  }
+
+  function setSidebarView(view) {
+    if (view === "files" && !page.folder) view = "outline";
+    sidebarView = view;
+    $$(".sidebar-tab").forEach(function (tab) {
+      var active = tab.dataset.view === view;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $$(".sidebar-view").forEach(function (panel) {
+      panel.classList.toggle("is-active", panel.dataset.view === view);
+    });
+    var input = $("#outlineFilter");
+    if (input) {
+      input.value = "";
+      input.placeholder = view === "files" ? "筛选文件" : "筛选标题";
+      input.setAttribute("aria-label", input.placeholder);
+    }
+    filterSidebar();
+    updateOutlineCount();
+    updateFileCount();
+  }
+
+  function renderFileList(meta) {
+    var list = $("#fileList");
+    var tab = $('.sidebar-tab[data-view="files"]');
+    var empty = $("#fileEmpty");
+    var folder = meta && meta.folder;
+    if (!list) return;
+    list.innerHTML = "";
+    if (!folder) {
+      if (tab) tab.hidden = true;
+      if (empty) empty.hidden = true;
+      if (sidebarView === "files") setSidebarView("outline");
+      return;
+    }
+    if (tab) tab.hidden = false;
+    var name = $("#folderName");
+    var path = $("#folderPath");
+    if (name) name.textContent = folder.label;
+    if (path) { path.textContent = folder.path; path.title = folder.path; }
+
+    folder.files.forEach(function (file) {
+      var li = doc.createElement("li");
+      var link = doc.createElement("a");
+      link.className = "file-link";
+      link.href = "#";
+      link.dataset.filePath = file.path;
+      link.title = file.rel;
+      if (file.path === meta.path) {
+        link.classList.add("is-active");
+        link.setAttribute("aria-current", "page");
+      }
+      var icon = doc.createElement("span");
+      icon.className = "file-icon";
+      icon.textContent = "MD";
+      var copy = doc.createElement("span");
+      copy.className = "file-copy";
+      var fileName = doc.createElement("span");
+      fileName.className = "file-name";
+      fileName.textContent = file.name;
+      copy.appendChild(fileName);
+      if (file.dir && file.dir !== ".") {
+        var fileDir = doc.createElement("span");
+        fileDir.className = "file-dir";
+        fileDir.textContent = file.dir;
+        copy.appendChild(fileDir);
+      }
+      link.appendChild(icon);
+      link.appendChild(copy);
+      li.appendChild(link);
+      list.appendChild(li);
+    });
+    if (empty) empty.hidden = folder.files.length !== 0;
+    filterFiles();
+    updateFileCount();
+  }
+
+  function visibleFileItems() {
+    return $$("#fileList li").filter(function (li) { return !li.hidden; });
+  }
+
+  function updateFileCount() {
+    var count = $("#fileCount");
+    if (!count) return;
+    var total = $$("#fileList li").length;
+    var query = sidebarView === "files" && $("#outlineFilter")
+      ? $("#outlineFilter").value.trim()
+      : "";
+    count.textContent = query ? String(visibleFileItems().length) + "/" + String(total) : String(total);
+  }
+
+  function filterFiles() {
+    var empty = $("#fileEmpty");
+    var input = $("#outlineFilter");
+    if (!input) return;
+    var query = sidebarView === "files" ? input.value.trim().toLowerCase() : "";
+    var shown = 0;
+    $$("#fileList li").forEach(function (li) {
+      var link = li.querySelector("a");
+      var text = (link && (link.title + " " + link.textContent) || "").toLowerCase();
+      var match = !query || text.indexOf(query) !== -1;
+      li.hidden = !match;
+      if (match) shown++;
+    });
+    if (empty) empty.hidden = shown !== 0;
+    updateFileCount();
+  }
+
+  function filterSidebar() {
+    if (sidebarView === "files") filterFiles();
+    else filterOutline();
   }
 
   /* ------------------------------------------------------------- outline */
@@ -55,7 +182,9 @@
     var count = $("#outlineCount");
     if (!count) return;
     var total = $$("#tocList li").length;
-    var query = ($("#outlineFilter") && $("#outlineFilter").value || "").trim();
+    var query = sidebarView === "outline" && $("#outlineFilter")
+      ? $("#outlineFilter").value.trim()
+      : "";
     count.textContent = query ? String(visibleTocItems().length) + "/" + String(total) : String(total);
   }
 
@@ -218,6 +347,52 @@
       wrap.className = "table-wrap";
       table.parentNode.insertBefore(wrap, table);
       wrap.appendChild(table);
+    });
+  }
+
+  /* --------------------------------------------------------------- images */
+  function imageFallback(img) {
+    if (!img || !img.parentNode) return;
+    if (img.dataset.fallbackHref) {
+      var href = img.dataset.fallbackHref;
+      var text = img.dataset.fallbackText || href;
+      var p = doc.createElement("p");
+      var a = doc.createElement("a");
+      a.href = href;
+      a.textContent = text;
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      p.appendChild(a);
+      var holder = img.closest("figure.media") || img.closest("p") || img;
+      holder.replaceWith(p);
+      return;
+    }
+    var missing = doc.createElement("span");
+    missing.className = "image-missing";
+    missing.textContent = "图片加载失败" + (img.alt ? " · " + img.alt : "");
+    var target = img.closest("figure.media") || img.closest("p") || img;
+    target.replaceWith(missing);
+  }
+
+  function bindImageStates(root) {
+    $$("img", root || doc).forEach(function (img) {
+      if (img.dataset.mdrBound === "1") return;
+      img.dataset.mdrBound = "1";
+      img.classList.add("is-loading");
+      img.addEventListener("load", function () {
+        img.classList.remove("is-loading");
+        img.classList.add("is-loaded");
+      }, { once: true });
+      img.addEventListener("error", function () { imageFallback(img); }, { once: true });
+      // A cached image can have finished before the listener was attached.
+      if (img.complete) {
+        if (img.naturalWidth > 0) {
+          img.classList.remove("is-loading");
+          img.classList.add("is-loaded");
+        } else {
+          imageFallback(img);
+        }
+      }
     });
   }
 
@@ -494,9 +669,11 @@
     collectHeadings();
     wrapTables();
     decorateMedia();
+    bindImageStates();
     addCopyButtons();
     if (window.mdrHighlight) window.mdrHighlight();
-    filterOutline(true);
+    if (!page.folder && sidebarView === "files") setSidebarView("outline");
+    filterSidebar();
     onScroll();
     if (window.location.hash.length > 1) {
       var id = decodeURIComponent(window.location.hash.slice(1));
@@ -537,24 +714,54 @@
 
     var filter = $("#outlineFilter");
     if (filter) {
-      filter.addEventListener("input", function () { filterOutline(false); });
+      filter.addEventListener("input", filterSidebar);
       filter.addEventListener("keydown", function (event) {
         if (event.key === "Escape") {
           event.preventDefault();
           filter.value = "";
-          filterOutline(true);
+          filterSidebar();
           filter.blur();
         } else if (event.key === "Enter") {
           event.preventDefault();
-          var first = visibleTocItems()[0];
-          var link = first && first.querySelector("a");
-          if (link) {
-            scrollToId(link.getAttribute("href").slice(1));
-            link.focus();
+          if (sidebarView === "files") {
+            var firstFile = visibleFileItems()[0];
+            var fileLink = firstFile && firstFile.querySelector("a");
+            if (fileLink) fileLink.click();
+          } else {
+            var first = visibleTocItems()[0];
+            var link = first && first.querySelector("a");
+            if (link) {
+              scrollToId(link.getAttribute("href").slice(1));
+              link.focus();
+            }
           }
         }
       });
     }
+
+    $$(".sidebar-tab").forEach(function (tab) {
+      tab.addEventListener("click", function () { setSidebarView(tab.dataset.view); });
+    });
+
+    ["#openFolderBtn", "#openFolderTop"].forEach(function (selector) {
+      var button = $(selector);
+      if (button) button.addEventListener("click", function () {
+        post("mdr:open-folder");
+      });
+    });
+
+    doc.addEventListener("click", function (event) {
+      var file = event.target.closest(".file-link[data-file-path]");
+      if (!file) return;
+      event.preventDefault();
+      $$(".file-link").forEach(function (link) {
+        link.classList.remove("is-active");
+        link.removeAttribute("aria-current");
+      });
+      file.classList.add("is-active");
+      file.setAttribute("aria-current", "page");
+      post(JSON.stringify({ cmd: "open-file", path: file.dataset.filePath }));
+    });
 
     doc.addEventListener("click", function (event) {
       var link = event.target.closest("a[href='#top']");
@@ -598,11 +805,13 @@
 
   /* ----------------------------------------------------------------- init */
   function init() {
+    renderFileList(page);
     collectHeadings();
+    setSidebarView(page.folder ? page.folder.defaultView : "outline");
     wrapTables();
     decorateMedia();
+    bindImageStates();
     addCopyButtons();
-    filterOutline(true);
     wire();
     onScroll();
   }

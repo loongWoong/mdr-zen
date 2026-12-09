@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
     about = "Lightweight Markdown viewer with live reload"
 )]
 struct Cli {
-    /// Markdown file to render (use '-' or pipe via stdin)
+    /// Markdown file or folder to render (use '-' or pipe via stdin)
     file: Option<PathBuf>,
 
     // Declared in alphabetical order, which is the order clap prints them in;

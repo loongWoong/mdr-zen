@@ -5,7 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — 行间 / MARGIN
+## [0.9.0] - 2026-12-09
+
+### Added
+
+- **Folder browsing.** `mdr <folder>` scans Markdown recursively (skipping
+  `.git`, `target`, `node_modules` and similar), opens the first document
+  (preferring `README.md`), and fills a sidebar file list. The sidebar now has
+  `文件 / 目录` tabs; clicking a file swaps the page in place. A folder button
+  opens the native directory picker, and folders can also be opened from
+  Finder.
+- **Asynchronous remote images.** The window no longer blocks the first render
+  on image downloads. Remote images keep their URLs, load through WebKit with
+  native `loading="lazy"`/`decoding="async"`, and a failed or non-image link is
+  restored to its original anchor. `--export html` still inlines every image
+  for a self-contained file.
+
+### Changed
+
+- The window CSP allows remote image schemes only; export keeps the stricter
+  `img-src data:` policy.
+- The web file list is data-driven from the document metadata, so live reload
+  and file switches update it without a page reload.
+
+## [0.8.0] — 行间 / MARGIN
 
 ### Added
 

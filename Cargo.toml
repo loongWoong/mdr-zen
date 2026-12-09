@@ -1,6 +1,6 @@
 [package]
 name = "mdr"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 description = "行间 — a focused Markdown reader with an editorial web reading surface"
@@ -115,6 +115,7 @@ syntect = { version = "5", default-features = false, features = [
   "parsing",
 ], optional = true }
 ureq = { version = "3", optional = true }
+rfd = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

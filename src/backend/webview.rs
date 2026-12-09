@@ -12,6 +12,17 @@ use crate::core::sanitize::sanitize_document_html;
 use crate::core::toc;
 use crate::vlog;
 
+/// Whether remote images are inlined while the page is built, or left as URLs
+/// for the engine to fetch after the Markdown has been laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageLoading {
+    /// `--export html`: one self-contained file, no network at read time.
+    Inline,
+    /// The window: render text first, let WebKit fetch remote images in
+    /// parallel with native lazy loading.
+    Async,
+}
+
 /// Events the page can send back to the native event loop.
 enum UserEvent {
     Quit,
@@ -20,15 +31,89 @@ enum UserEvent {
     ScrollToAnchor(String),
     /// Load another local Markdown document in this window (#55).
     OpenDocument(PathBuf),
+    /// Pick a directory and replace the document with its first Markdown file.
+    OpenFolder,
+    /// Open a directory handed to the app by Finder.
+    OpenFolderAt(PathBuf),
+    /// Select a document from the sidebar's file list.
+    OpenFile(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IpcCommand {
+    Quit,
+    OpenFolder,
+    OpenFile(PathBuf),
+}
+
+/// Resolve a CLI argument that may be a file or a directory. A directory opens
+/// its first Markdown file and carries the folder context for the file list.
+fn resolve_initial_document(
+    input: &Path,
+) -> Result<(PathBuf, Option<FolderContext>), Box<dyn std::error::Error>> {
+    let canonical = std::fs::canonicalize(input).unwrap_or_else(|_| {
+        std::env::current_dir().map_or_else(|_| input.to_path_buf(), |cwd| cwd.join(input))
+    });
+    if canonical.is_dir() {
+        let folder = FolderContext::from_root(&canonical, true, true);
+        let first = folder
+            .first_markdown()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                format!(
+                    "no Markdown files found in folder '{}'",
+                    canonical.display()
+                )
+            })?;
+        return Ok((first, Some(folder)));
+    }
+    // Piped documents live in a temp directory full of other temp documents;
+    // showing that as a "folder" would be noise.
+    let folder = if canonical.starts_with(std::env::temp_dir().join("mdr")) {
+        None
+    } else {
+        Some(FolderContext::for_file(&canonical))
+    };
+    Ok((canonical, folder))
+}
+
+/// Build the first page of a folder: its preferred Markdown file and the
+/// sidebar's file list.
+fn render_folder_start(
+    dir: &Path,
+) -> Result<(PathBuf, String, FolderContext), Box<dyn std::error::Error>> {
+    let folder = FolderContext::from_root(dir, true, true);
+    let first = folder
+        .first_markdown()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("no Markdown files found in folder '{}'", dir.display()))?;
+    let content = std::fs::read_to_string(&first)?;
+    let base_dir = first
+        .parent()
+        .map_or_else(|| dir.to_path_buf(), std::path::Path::to_path_buf);
+    let body = resolve_local_images_async(
+        &expand_remote_image_links_async(&parse_markdown(&content)),
+        &base_dir,
+    );
+    let page = build_page_for(
+        &body,
+        &toc::extract_toc(&content),
+        crate::core::theme(),
+        false,
+        Some(&first),
+        true,
+        Some(&folder),
+    );
+    Ok((first, page, folder))
 }
 
 /// Render `file_path` to the page `run` would load, without opening a window,
 /// for `--export html`; `allow_connect` is `--allow-connect`.
 pub fn export(file_path: &Path, allow_connect: bool) -> Result<String, Box<dyn std::error::Error>> {
-    let canonical_file = std::fs::canonicalize(file_path)?;
+    let (canonical_file, _folder) = resolve_initial_document(file_path)?;
     // A piped document lives in a temp file; its images do not.
     let base_dir = crate::core::document_base_dir(&canonical_file);
-    let markdown = std::fs::read_to_string(file_path)?;
+    let markdown = std::fs::read_to_string(&canonical_file)?;
     let body = resolve_local_images(
         &expand_remote_image_links(&parse_markdown(&markdown)),
         &base_dir,
@@ -39,6 +124,8 @@ pub fn export(file_path: &Path, allow_connect: bool) -> Result<String, Box<dyn s
         crate::core::theme(),
         allow_connect,
         Some(&canonical_file),
+        false,
+        None,
     ))
 }
 
@@ -46,13 +133,10 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // Canonicalize the file path first so parent() always gives an absolute directory.
     // Without this, a bare filename like "README.md" gives parent() = "" (empty),
     // which breaks relative image resolution when CWD differs from expected.
-    let canonical_file = std::fs::canonicalize(&file_path).unwrap_or_else(|_| {
-        // If canonicalize fails, try current_dir + file_path
-        std::env::current_dir().map_or_else(|_| file_path.clone(), |cwd| cwd.join(&file_path))
-    });
+    let (canonical_file, folder) = resolve_initial_document(&file_path)?;
     // A piped document lives in a temp file; its images do not.
     let base_dir = crate::core::document_base_dir(&canonical_file);
-    let markdown_content = std::fs::read_to_string(&file_path)?;
+    let markdown_content = std::fs::read_to_string(&canonical_file)?;
     vlog!("webview: file_path={}", file_path.display());
     vlog!("webview: base_dir={}", base_dir.display());
     vlog!(
@@ -75,7 +159,8 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let html_body = resolve_local_images(&expand_remote_image_links(&html_body), &base_dir);
+    let html_body =
+        resolve_local_images_async(&expand_remote_image_links_async(&html_body), &base_dir);
     let toc_entries = toc::extract_toc(&markdown_content);
     let full_html = build_page_for(
         &html_body,
@@ -83,9 +168,11 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         crate::core::theme(),
         false,
         Some(&canonical_file),
+        true,
+        folder.as_ref(),
     );
 
-    let watch = crate::core::watcher::watch_file(&file_path)?;
+    let watch = crate::core::watcher::watch_file(&canonical_file)?;
 
     let (icon_rgba, icon_w, icon_h) = crate::core::icon::load_icon_rgba();
 
@@ -93,10 +180,12 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let quit_proxy = event_loop.create_proxy();
     let nav_proxy = event_loop.create_proxy();
     let open_proxy = event_loop.create_proxy();
+    let folder_proxy = event_loop.create_proxy();
+    let file_proxy = event_loop.create_proxy();
 
     // The document currently on screen, shared with the navigation handler so
     // relative links keep resolving after another file has been opened.
-    let current_doc = Arc::new(Mutex::new(canonical_file));
+    let current_doc = Arc::new(Mutex::new(canonical_file.clone()));
     let nav_doc = Arc::clone(&current_doc);
 
     // Create a native Edit menu so that Cmd+C/Ctrl+C/V/X/A work on all platforms
@@ -122,7 +211,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let mut window_builder = WindowBuilder::new()
         .with_title(format!(
             "行间 · {}",
-            file_path
+            canonical_file
                 .file_name()
                 .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
         ))
@@ -154,11 +243,19 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
 
-    let ipc_handler = move |request: wry::http::Request<String>| {
-        if is_quit_request(request.body()) {
-            let _ = quit_proxy.send_event(UserEvent::Quit);
-        }
-    };
+    let ipc_handler =
+        move |request: wry::http::Request<String>| match parse_ipc_command(request.body()) {
+            Some(IpcCommand::Quit) => {
+                let _ = quit_proxy.send_event(UserEvent::Quit);
+            }
+            Some(IpcCommand::OpenFolder) => {
+                let _ = folder_proxy.send_event(UserEvent::OpenFolder);
+            }
+            Some(IpcCommand::OpenFile(path)) => {
+                let _ = file_proxy.send_event(UserEvent::OpenFile(path));
+            }
+            None => {}
+        };
 
     // Nothing but mdr's own document may ever be loaded in this window: a link
     // used to replace the document with no way back (#55), and a hostile
@@ -211,8 +308,9 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .build(&window)?;
 
     let mut watch = watch;
-    let mut watched_file = file_path;
+    let mut watched_file = canonical_file;
     let mut base_dir = base_dir;
+    let mut folder = folder;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -221,10 +319,14 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         if watch.changes().try_recv().is_ok() {
             while watch.changes().try_recv().is_ok() {}
             if let Ok(content) = std::fs::read_to_string(&watched_file) {
-                let _ = webview.evaluate_script(&document_swap_script_for(
+                if let Some(folder) = folder.as_mut() {
+                    folder.refresh();
+                }
+                let _ = webview.evaluate_script(&document_swap_script_in_folder(
                     &content,
                     &base_dir,
                     Some(&watched_file),
+                    folder.as_ref(),
                 ));
             }
         }
@@ -234,7 +336,11 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 // A document opened from Finder or `open -a`. macOS delivers it
                 // as an Apple Event rather than an argv entry.
                 if let Some(path) = urls.iter().find_map(|url| url.to_file_path().ok()) {
-                    let _ = open_proxy.send_event(UserEvent::OpenDocument(path));
+                    if path.is_dir() {
+                        let _ = open_proxy.send_event(UserEvent::OpenFolderAt(path));
+                    } else {
+                        let _ = open_proxy.send_event(UserEvent::OpenDocument(path));
+                    }
                 }
             }
             Event::WindowEvent {
@@ -245,9 +351,81 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::ScrollToAnchor(anchor)) => {
                 let _ = webview.evaluate_script(&scroll_to_anchor_script(&anchor));
             }
+            Event::UserEvent(UserEvent::OpenFile(path)) => {
+                let Ok(path) = std::fs::canonicalize(&path) else {
+                    return;
+                };
+                let inside = folder.as_ref().is_none_or(|folder| folder.contains(&path));
+                if path.is_file() && is_markdown_extension(&path) && inside {
+                    let _ = open_proxy.send_event(UserEvent::OpenDocument(path));
+                } else {
+                    vlog!("refused file-list path: {}", path.display());
+                }
+            }
+            Event::UserEvent(UserEvent::OpenFolder) => {
+                let Some(dir) = rfd::FileDialog::new()
+                    .set_title("打开 Markdown 文件夹")
+                    .pick_folder()
+                else {
+                    return;
+                };
+                match render_folder_start(&dir) {
+                    Ok((first, page, new_folder)) => {
+                        let new_base = first
+                            .parent()
+                            .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
+                        let _ = webview.load_html(&page);
+                        base_dir = new_base;
+                        watched_file.clone_from(&first);
+                        folder = Some(new_folder);
+                        if let Ok(new_watch) = crate::core::watcher::watch_file(&first) {
+                            watch = new_watch;
+                        }
+                        if let Ok(mut doc) = current_doc.lock() {
+                            doc.clone_from(&first);
+                        }
+                        window.set_title(&format!(
+                            "行间 · {}",
+                            first
+                                .file_name()
+                                .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = webview.evaluate_script(&notify_script(&error.to_string()));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::OpenFolderAt(dir)) => match render_folder_start(&dir) {
+                Ok((first, page, new_folder)) => {
+                    let new_base = first
+                        .parent()
+                        .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
+                    let _ = webview.load_html(&page);
+                    base_dir = new_base;
+                    watched_file.clone_from(&first);
+                    folder = Some(new_folder);
+                    if let Ok(new_watch) = crate::core::watcher::watch_file(&first) {
+                        watch = new_watch;
+                    }
+                    if let Ok(mut doc) = current_doc.lock() {
+                        doc.clone_from(&first);
+                    }
+                    window.set_title(&format!(
+                        "行间 · {}",
+                        first
+                            .file_name()
+                            .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
+                    ));
+                }
+                Err(error) => {
+                    let _ = webview.evaluate_script(&notify_script(&error.to_string()));
+                }
+            },
             Event::UserEvent(UserEvent::OpenDocument(path)) => {
                 // Reuse the live-reload machinery: the page stays the same, only
                 // its content and table of contents are replaced.
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
                 let Ok(content) = std::fs::read_to_string(&path) else {
                     vlog!("cannot open linked document: {}", path.display());
                     return;
@@ -255,11 +433,25 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 let new_base = path
                     .parent()
                     .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
+                if let Some(current) = folder.as_mut() {
+                    if current.contains(&path) {
+                        current.refresh();
+                    } else {
+                        folder = Some(FolderContext::for_file(&path));
+                    }
+                } else {
+                    folder = Some(FolderContext::for_file(&path));
+                }
                 // Unlike a live reload, opening another document starts at the
                 // top of the page.
                 let js = format!(
                     "{} window.scrollTo(0, 0);",
-                    document_swap_script_for(&content, &new_base, Some(&path))
+                    document_swap_script_in_folder(
+                        &content,
+                        &new_base,
+                        Some(&path),
+                        folder.as_ref()
+                    )
                 );
                 let _ = webview.evaluate_script(&js);
 
@@ -293,12 +485,21 @@ fn document_swap_script(markdown: &str, base_dir: &Path) -> String {
 /// The same swap with the document path, so the chrome's file name, path,
 /// character count and title follow a link to another Markdown file.
 fn document_swap_script_for(markdown: &str, base_dir: &Path, path: Option<&Path>) -> String {
-    let body = resolve_local_images(
-        &expand_remote_image_links(&parse_markdown(markdown)),
+    document_swap_script_in_folder(markdown, base_dir, path, None)
+}
+
+fn document_swap_script_in_folder(
+    markdown: &str,
+    base_dir: &Path,
+    path: Option<&Path>,
+    folder: Option<&FolderContext>,
+) -> String {
+    let body = resolve_local_images_async(
+        &expand_remote_image_links_async(&parse_markdown(markdown)),
         base_dir,
     );
     let toc_entries = toc::extract_toc(markdown);
-    let parts = render_content(&body, &toc_entries, path);
+    let parts = render_content(&body, &toc_entries, path, folder);
     let content = serde_json::to_string(&parts.content).unwrap_or_default();
     let toc = serde_json::to_string(&parts.toc).unwrap_or_default();
     let meta = parts.info.meta_json();
@@ -357,6 +558,46 @@ fn expand_remote_image_links(html: &str) -> String {
     .to_string()
 }
 
+/// The async counterpart of [`expand_remote_image_links`]: turn a likely
+/// image link into an `<img>` immediately, without waiting for a download.
+/// The URL is kept as the image source; `data-fallback-href` lets the page
+/// restore the original link if the URL turns out to be a normal page or the
+/// download fails.
+fn expand_remote_image_links_async(html: &str) -> String {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r#"(?s)<p>\s*<a\s+href="([^"]+)"[^>]*>(.*?)</a>\s*</p>"#)
+            .expect("valid linked-image regex")
+    });
+    static TAGS: OnceLock<regex::Regex> = OnceLock::new();
+    let tags = TAGS.get_or_init(|| regex::Regex::new(r"<[^>]*>").expect("valid tag regex"));
+
+    re.replace_all(html, |caps: &regex::Captures| {
+        let href = unescape_url_entities(&caps[1]);
+        if !crate::core::net::is_remote_url(&href) {
+            return caps[0].to_string();
+        }
+        let text = tags.replace_all(&caps[2], "").trim().to_string();
+        if !looks_like_image_link(&href, &text) {
+            return caps[0].to_string();
+        }
+        let src = escape_attr(&href);
+        let alt = escape_attr(&text);
+        let fallback = escape_attr(&href);
+        if href.to_ascii_lowercase().contains("favicon") {
+            format!(
+                r#"<p class="link-icon"><img src="{src}" alt="{alt}" class="linked-icon" data-fallback-href="{fallback}" data-fallback-text="{alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></p>"#
+            )
+        } else {
+            format!(
+                r#"<p><img src="{src}" alt="{alt}" class="linked-image" data-fallback-href="{fallback}" data-fallback-text="{alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></p>"#
+            )
+        }
+    })
+    .to_string()
+}
+
 fn looks_like_image_link(href: &str, text: &str) -> bool {
     let lower = href.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or(&lower);
@@ -401,11 +642,43 @@ fn looks_like_image_link(href: &str, text: &str) -> bool {
     )
 }
 
+/// Add the attributes that make a remote image load after the document is
+/// laid out, without duplicating any the author already wrote.
+fn async_image_tag(tag: &str) -> String {
+    let mut out = tag.to_string();
+    for attr in [
+        "loading=\"lazy\"",
+        "decoding=\"async\"",
+        "referrerpolicy=\"no-referrer\"",
+    ] {
+        let name = attr.split('=').next().unwrap_or(attr);
+        if !out.to_ascii_lowercase().contains(&format!(" {name}=")) {
+            out = out.replacen('>', &format!(" {attr}>"), 1);
+        }
+    }
+    out
+}
+
 /// Resolve local image paths to inline base64 data URIs.
 /// wry's `with_html()` does not allow loading file:// URLs, so we must embed images directly.
 /// SVG files are rasterized to PNG first (to avoid executing embedded scripts/links).
 /// Handles both `<img src="...">` and `<img alt="..." src="...">` attribute orders.
 fn resolve_local_images(html: &str, base_dir: &std::path::Path) -> String {
+    resolve_local_images_with_mode(html, base_dir, ImageLoading::Inline)
+}
+
+/// Local files are always inlined because a null-origin page cannot read them.
+/// Remote files are left as URLs in Async mode and gain native lazy-loading
+/// attributes; Inline mode keeps the old download-and-base64 path.
+fn resolve_local_images_async(html: &str, base_dir: &std::path::Path) -> String {
+    resolve_local_images_with_mode(html, base_dir, ImageLoading::Async)
+}
+
+fn resolve_local_images_with_mode(
+    html: &str,
+    base_dir: &std::path::Path,
+    mode: ImageLoading,
+) -> String {
     use std::sync::OnceLock;
     vlog!("resolve_local_images: base_dir={}", base_dir.display());
     // Match the entire <img ...> tag with src="..." anywhere inside
@@ -422,6 +695,9 @@ fn resolve_local_images(html: &str, base_dir: &std::path::Path) -> String {
         // fails — offline mode, network error, non-image answer — the URL is
         // left alone and the browser simply shows a broken image.
         if crate::core::net::is_remote_url(src) {
+            if mode == ImageLoading::Async {
+                return async_image_tag(full_tag);
+            }
             return match crate::core::net::remote_image_data_uri(&unescape_url_entities(src)) {
                 Some(data_uri) => {
                     vlog!("    → remote image inlined ({} bytes)", data_uri.len());
@@ -712,7 +988,189 @@ fn build_page(
     theme: crate::core::Theme,
     allow_connect: bool,
 ) -> String {
-    build_page_for(body, toc_entries, theme, allow_connect, None)
+    build_page_for(body, toc_entries, theme, allow_connect, None, false, None)
+}
+
+const MAX_FOLDER_FILES: usize = 2000;
+const MAX_FOLDER_DEPTH: usize = 6;
+const SKIP_FOLDER_NAMES: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".cache",
+    ".next",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+];
+
+#[derive(Debug, Clone)]
+struct FileEntry {
+    path: PathBuf,
+    /// Path relative to the folder root, always with `/` separators.
+    rel: String,
+    name: String,
+    dir: String,
+}
+
+/// A directory of Markdown files shown in the sidebar. A file opened on its
+/// own still gets one of these for its siblings; a directory opened explicitly
+/// is scanned recursively.
+#[derive(Debug, Clone)]
+struct FolderContext {
+    root: PathBuf,
+    recursive: bool,
+    explicit: bool,
+    label: String,
+    files: Vec<FileEntry>,
+}
+
+impl FolderContext {
+    fn from_root(root: &Path, recursive: bool, explicit: bool) -> Self {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let label = root.file_name().map_or_else(
+            || root.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let files = scan_markdown_files(&root, recursive);
+        Self {
+            root,
+            recursive,
+            explicit,
+            label,
+            files,
+        }
+    }
+
+    fn for_file(file: &Path) -> Self {
+        let root = file.parent().unwrap_or_else(|| Path::new("."));
+        Self::from_root(root, false, false)
+    }
+
+    fn refresh(&mut self) {
+        self.files = scan_markdown_files(&self.root, self.recursive);
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
+    fn first_markdown(&self) -> Option<&Path> {
+        for preferred in ["README.md", "readme.md", "index.md", "README.markdown"] {
+            if let Some(entry) = self.files.iter().find(|entry| entry.rel == preferred) {
+                return Some(&entry.path);
+            }
+        }
+        self.files.first().map(|entry| entry.path.as_path())
+    }
+
+    fn default_view(&self) -> &'static str {
+        if self.explicit && self.files.len() > 1 {
+            "files"
+        } else {
+            "outline"
+        }
+    }
+}
+
+fn is_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdown")
+        })
+}
+
+fn scan_markdown_files(root: &Path, recursive: bool) -> Vec<FileEntry> {
+    let mut files = Vec::new();
+    collect_markdown_files(root, root, recursive, 0, &mut files);
+    files.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    files
+}
+
+fn collect_markdown_files(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+    files: &mut Vec<FileEntry>,
+) {
+    if files.len() >= MAX_FOLDER_FILES {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+    for entry in entries {
+        if files.len() >= MAX_FOLDER_FILES {
+            return;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if recursive
+                && depth < MAX_FOLDER_DEPTH
+                && !SKIP_FOLDER_NAMES.contains(&name.to_ascii_lowercase().as_str())
+            {
+                collect_markdown_files(root, &path, recursive, depth + 1, files);
+            }
+            continue;
+        }
+        if !file_type.is_file() || !is_markdown_extension(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = path
+            .file_stem()
+            .map_or_else(|| rel.clone(), |stem| stem.to_string_lossy().into_owned());
+        let dir = Path::new(&rel)
+            .parent()
+            .map_or_else(String::new, |parent| parent.to_string_lossy().into_owned());
+        let dir = if dir.is_empty() { ".".to_string() } else { dir };
+        files.push(FileEntry {
+            path,
+            rel,
+            name,
+            dir,
+        });
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileMeta {
+    path: String,
+    rel: String,
+    name: String,
+    dir: String,
+}
+
+#[derive(Debug, Clone)]
+struct FolderMeta {
+    label: String,
+    path: String,
+    default_view: String,
+    files: Vec<FileMeta>,
 }
 
 /// Everything the chrome needs to describe the document on screen.
@@ -724,10 +1182,11 @@ struct PageInfo {
     title: String,
     chars: usize,
     minutes: usize,
+    folder: Option<FolderMeta>,
 }
 
 impl PageInfo {
-    fn new(path: Option<&Path>, plain: &str) -> Self {
+    fn new(path: Option<&Path>, plain: &str, folder: Option<&FolderContext>) -> Self {
         let chars = plain.chars().filter(|c| !c.is_whitespace()).count();
         let minutes = if chars == 0 {
             0
@@ -758,6 +1217,21 @@ impl PageInfo {
             .filter(|stem| !stem.is_empty())
             .unwrap_or(&file_name)
             .to_string();
+        let folder = folder.map(|folder| FolderMeta {
+            label: folder.label.clone(),
+            path: shorten_home(&folder.root),
+            default_view: folder.default_view().to_string(),
+            files: folder
+                .files
+                .iter()
+                .map(|file| FileMeta {
+                    path: file.path.to_string_lossy().into_owned(),
+                    rel: file.rel.clone(),
+                    name: file.name.clone(),
+                    dir: file.dir.clone(),
+                })
+                .collect(),
+        });
         Self {
             file_name,
             dir,
@@ -765,6 +1239,7 @@ impl PageInfo {
             title,
             chars,
             minutes,
+            folder,
         }
     }
 
@@ -781,6 +1256,19 @@ impl PageInfo {
     }
 
     fn meta_json(&self) -> String {
+        let folder = self.folder.as_ref().map(|folder| {
+            serde_json::json!({
+                "label": folder.label,
+                "path": folder.path,
+                "defaultView": folder.default_view,
+                "files": folder.files.iter().map(|file| serde_json::json!({
+                    "path": file.path,
+                    "rel": file.rel,
+                    "name": file.name,
+                    "dir": file.dir,
+                })).collect::<Vec<_>>(),
+            })
+        });
         serde_json::json!({
             "fileName": self.file_name,
             "dir": self.dir,
@@ -788,6 +1276,7 @@ impl PageInfo {
             "title": self.title,
             "charsLabel": self.chars_label(),
             "readLabel": self.read_label(),
+            "folder": folder,
         })
         .to_string()
     }
@@ -852,13 +1341,14 @@ fn render_content(
     body: &str,
     toc_entries: &[toc::TocEntry],
     path: Option<&Path>,
+    folder: Option<&FolderContext>,
 ) -> RenderedContent {
     // Every piece of document HTML goes through the sanitiser here, once.
     let body = sanitize_document_html(body);
     let toc = build_toc_html(toc_entries);
     let toc_count = toc.matches("<li class=\"toc-h").count();
     let plain = plain_text_from_html(&body);
-    let mut info = PageInfo::new(path, &plain);
+    let mut info = PageInfo::new(path, &plain, folder);
 
     let (hero, rest, title) = split_hero(&body);
     if let Some(title) = title {
@@ -955,8 +1445,10 @@ fn build_page_for(
     theme: crate::core::Theme,
     allow_connect: bool,
     path: Option<&Path>,
+    async_images: bool,
+    folder: Option<&FolderContext>,
 ) -> String {
-    let parts = render_content(body, toc_entries, path);
+    let parts = render_content(body, toc_entries, path, folder);
     let info = &parts.info;
 
     let theme_attr = match theme {
@@ -997,14 +1489,60 @@ fn build_page_for(
     } else {
         String::new()
     };
+    let default_view = info
+        .folder
+        .as_ref()
+        .map_or("outline", |folder| folder.default_view.as_str());
+    let files_active = if default_view == "files" {
+        "is-active"
+    } else {
+        ""
+    };
+    let outline_active = if default_view == "outline" {
+        "is-active"
+    } else {
+        ""
+    };
+    let files_hidden = if info.folder.is_some() { "" } else { "hidden" };
+    let file_count = info.folder.as_ref().map_or(0, |folder| folder.files.len());
+    let folder_name = info
+        .folder
+        .as_ref()
+        .map_or("", |folder| folder.label.as_str());
+    let folder_path = info
+        .folder
+        .as_ref()
+        .map_or("", |folder| folder.path.as_str());
+    let filter_placeholder = if default_view == "files" {
+        "筛选文件"
+    } else {
+        "筛选标题"
+    };
+
     let connect_src = if allow_connect { "'self'" } else { "'none'" };
+    // The window leaves remote images to WebKit, so its CSP has to admit the
+    // two schemes an <img> can request. Export keeps `data:` only because it
+    // has already inlined every image.
+    let img_src = if async_images && !crate::core::offline() {
+        "data: https: http:"
+    } else {
+        "data:"
+    };
     let page_title = escape_html(&format!("{} · 行间", info.title));
 
     PAGE_TEMPLATE
         .replace("{{THEME_ATTR}}", theme_attr)
         .replace("{{CONNECT_SRC}}", connect_src)
+        .replace("{{IMG_SRC}}", img_src)
         .replace("{{PAGE_TITLE}}", &page_title)
         .replace("{{CSS}}", &css)
+        .replace("{{FILES_ACTIVE}}", files_active)
+        .replace("{{OUTLINE_ACTIVE}}", outline_active)
+        .replace("{{FILES_TAB_HIDDEN}}", files_hidden)
+        .replace("{{FILE_COUNT}}", &file_count.to_string())
+        .replace("{{FOLDER_NAME}}", &escape_html(folder_name))
+        .replace("{{FOLDER_PATH}}", &escape_html(folder_path))
+        .replace("{{FILTER_PLACEHOLDER}}", filter_placeholder)
         .replace("{{FILE_NAME}}", &escape_html(&info.file_name))
         .replace("{{PATH}}", &escape_attr(&info.path))
         .replace("{{DIR}}", &escape_html(&info.dir))
@@ -1058,6 +1596,33 @@ fn open_in_system_browser(url: &str) {
 /// JavaScript cannot close a wry window on its own, so the request has to
 /// travel back to the tao event loop.
 const IPC_QUIT: &str = "mdr:quit";
+const IPC_OPEN_FOLDER: &str = "mdr:open-folder";
+
+/// Parse a page request. File paths travel as JSON so spaces and non-ASCII
+/// characters do not need a bespoke escaping scheme.
+fn parse_ipc_command(message: &str) -> Option<IpcCommand> {
+    if message == IPC_QUIT {
+        return Some(IpcCommand::Quit);
+    }
+    if message == IPC_OPEN_FOLDER {
+        return Some(IpcCommand::OpenFolder);
+    }
+    let value: serde_json::Value = serde_json::from_str(message).ok()?;
+    if value.get("cmd").and_then(serde_json::Value::as_str) == Some("open-file") {
+        let path = value.get("path").and_then(serde_json::Value::as_str)?;
+        if !path.is_empty() {
+            return Some(IpcCommand::OpenFile(PathBuf::from(path)));
+        }
+    }
+    None
+}
+
+fn notify_script(message: &str) -> String {
+    let message = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(function(){{var m={message};if(window.mdrNotify)window.mdrNotify(m);else console.log(m);}})();"
+    )
+}
 
 /// Whether an IPC message from the page is a request to close the window.
 /// Matched exactly: the page renders untrusted Markdown, so anything but the
@@ -2521,6 +3086,146 @@ mod tests {
     #[test]
     fn quit_request_is_recognised() {
         assert!(is_quit_request(IPC_QUIT));
+    }
+
+    // --- folders and the file list ---
+
+    #[test]
+    fn a_folder_is_scanned_for_markdown_and_skips_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Index\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/a.md"), "# A\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "not markdown").unwrap();
+        std::fs::write(dir.path().join(".hidden.md"), "# no\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/no.md"), "# no\n").unwrap();
+
+        let folder = FolderContext::from_root(dir.path(), true, true);
+        let rels: Vec<&str> = folder.files.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(rels, ["docs/a.md", "README.md"]);
+        assert_eq!(
+            folder.first_markdown().and_then(Path::file_name),
+            Some(std::ffi::OsStr::new("README.md"))
+        );
+        assert_eq!(folder.default_view(), "files");
+    }
+
+    #[test]
+    fn a_file_gets_its_siblings_without_recursing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.md"), "# One\n").unwrap();
+        std::fs::write(dir.path().join("two.markdown"), "# Two\n").unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/three.md"), "# Three\n").unwrap();
+
+        let folder = FolderContext::for_file(&dir.path().join("one.md"));
+        let rels: Vec<&str> = folder.files.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(rels, ["one.md", "two.markdown"]);
+        assert_eq!(folder.default_view(), "outline");
+    }
+
+    #[test]
+    fn a_directory_argument_opens_its_first_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Read me\n").unwrap();
+        let (file, folder) = resolve_initial_document(dir.path()).unwrap();
+        assert_eq!(file.file_name().unwrap(), "README.md");
+        assert!(folder.is_some());
+    }
+
+    #[test]
+    fn ipc_commands_carry_paths_through_json() {
+        assert_eq!(parse_ipc_command(IPC_QUIT), Some(IpcCommand::Quit));
+        assert_eq!(
+            parse_ipc_command(IPC_OPEN_FOLDER),
+            Some(IpcCommand::OpenFolder)
+        );
+        let message = serde_json::json!({
+            "cmd": "open-file",
+            "path": "/tmp/文档 with space.md",
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&message),
+            Some(IpcCommand::OpenFile(PathBuf::from(
+                "/tmp/文档 with space.md"
+            )))
+        );
+        assert_eq!(parse_ipc_command("{\"cmd\":\"open-file\"}"), None);
+        assert_eq!(parse_ipc_command("nonsense"), None);
+    }
+
+    #[test]
+    fn folder_metadata_reaches_the_page_and_the_file_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.md"), "# One\n").unwrap();
+        std::fs::write(dir.path().join("two.md"), "# Two\n").unwrap();
+        let folder = FolderContext::from_root(dir.path(), true, true);
+        let path = folder.first_markdown().map(Path::to_path_buf).unwrap();
+        let page = build_page_for(
+            "<h1>One</h1><p>text</p>",
+            &[],
+            crate::core::Theme::Auto,
+            false,
+            Some(&path),
+            true,
+            Some(&folder),
+        );
+        assert!(page.contains("sidebar-tabs"), "{page}");
+        assert!(page.contains(r#""defaultView":"files""#), "{page}");
+        assert!(page.contains(r#""rel":"one.md""#), "{page}");
+        assert!(page.contains(r#""rel":"two.md""#), "{page}");
+    }
+
+    #[test]
+    fn the_window_csp_allows_direct_remote_images() {
+        let body = r#"<p><img src="https://example.com/a.png" alt="a"></p>"#;
+        let page = build_page_for(body, &[], crate::core::Theme::Auto, false, None, true, None);
+        assert!(page.contains("img-src data: https: http:"), "{page}");
+        assert!(
+            page.contains(r#"src="https://example.com/a.png""#),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn export_keeps_the_data_only_image_csp() {
+        let page = build_html("<p>hi</p>", &[]);
+        assert!(page.contains("img-src data:;"), "{page}");
+        assert!(!page.contains("img-src data: https:"), "{page}");
+    }
+
+    #[test]
+    fn a_likely_image_link_becomes_an_async_image() {
+        let html = r#"<p><a href="https://images.example.com/a.png">shot</a></p>"#;
+        let out = expand_remote_image_links_async(html);
+        assert!(
+            out.contains(r#"src="https://images.example.com/a.png""#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"data-fallback-href="https://images.example.com/a.png""#),
+            "{out}"
+        );
+        assert!(out.contains("loading=\"lazy\""), "{out}");
+        assert!(!out.contains("data:image"), "{out}");
+    }
+
+    #[test]
+    fn async_remote_images_keep_their_url_and_local_images_are_inlined() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dot.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .unwrap();
+        let html = r#"<img src="https://example.com/a.png"><img src="dot.png">"#;
+        let out = resolve_local_images_async(html, dir.path());
+        assert!(out.contains(r#"src="https://example.com/a.png""#), "{out}");
+        assert!(out.contains("loading=\"lazy\""), "{out}");
+        assert!(out.contains("data:image/png;base64,"), "{out}");
     }
 
     // --- remote links that point at images ---

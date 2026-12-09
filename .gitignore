@@ -3,3 +3,6 @@
 *.pdb
 .DS_Store
 .claude/
+
+# local packaged app (the zip is the distributable)
+dist/*.app/

@@ -2,7 +2,7 @@
 <html{{THEME_ATTR}}>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; connect-src {{CONNECT_SRC}}; form-action 'none'; base-uri 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src {{IMG_SRC}}; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; connect-src {{CONNECT_SRC}}; form-action 'none'; base-uri 'none';">
 <meta name="color-scheme" content="light dark">
 <title>{{PAGE_TITLE}}</title>
 <style>{{CSS}}</style>
@@ -32,25 +32,45 @@
     <div class="doc-path" id="sidebarPath" title="{{PATH}}">{{DIR}}</div>
   </div>
 
-  <div class="outline-head">
-    <span class="outline-title">目录</span>
-    <span class="outline-count" id="outlineCount">{{TOC_COUNT}}</span>
+  <div class="sidebar-tabs" role="tablist" aria-label="侧栏视图">
+    <button type="button" class="sidebar-tab {{FILES_ACTIVE}}" data-view="files" role="tab" {{FILES_TAB_HIDDEN}}>
+      文件 <span class="tab-count" id="fileCount">{{FILE_COUNT}}</span>
+    </button>
+    <button type="button" class="sidebar-tab {{OUTLINE_ACTIVE}}" data-view="outline" role="tab">
+      目录 <span class="tab-count" id="outlineCount">{{TOC_COUNT}}</span>
+    </button>
   </div>
   <label class="outline-filter" for="outlineFilter">
     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="M12.5 12.5L17 17"/></svg>
-    <input id="outlineFilter" type="search" placeholder="筛选标题" autocomplete="off" spellcheck="false" aria-label="筛选标题">
+    <input id="outlineFilter" type="search" placeholder="{{FILTER_PLACEHOLDER}}" autocomplete="off" spellcheck="false" aria-label="筛选">
     <kbd>/</kbd>
   </label>
 
-  <nav class="outline" aria-label="文档目录">
-    <a class="outline-top" id="outlineTop" href="#top">
-      <span class="outline-top-icon" aria-hidden="true">↑</span>
-      <span>回到开头</span>
-      <span class="outline-top-label">TOP</span>
-    </a>
-    <ul id="tocList">{{TOC}}</ul>
-    <p class="outline-empty" id="outlineEmpty" hidden>没有匹配的标题</p>
-  </nav>
+  <section class="sidebar-view files-view {{FILES_ACTIVE}}" id="filesView" data-view="files" aria-label="Markdown 文件">
+    <div class="folder-bar">
+      <div class="folder-copy">
+        <span class="folder-name" id="folderName">{{FOLDER_NAME}}</span>
+        <span class="folder-path" id="folderPath" title="{{FOLDER_PATH}}">{{FOLDER_PATH}}</span>
+      </div>
+      <button type="button" class="icon-btn folder-btn" id="openFolderBtn" title="打开文件夹" aria-label="打开文件夹">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4l1.6 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/><path d="M10 9v4M8 11h4"/></svg>
+      </button>
+    </div>
+    <ul class="file-list" id="fileList"></ul>
+    <p class="outline-empty" id="fileEmpty" hidden>此文件夹没有 Markdown 文件</p>
+  </section>
+
+  <section class="sidebar-view outline-view {{OUTLINE_ACTIVE}}" id="outlineView" data-view="outline" aria-label="文档目录">
+    <nav class="outline">
+      <a class="outline-top" id="outlineTop" href="#top">
+        <span class="outline-top-icon" aria-hidden="true">↑</span>
+        <span>回到开头</span>
+        <span class="outline-top-label">TOP</span>
+      </a>
+      <ul id="tocList">{{TOC}}</ul>
+      <p class="outline-empty" id="outlineEmpty" hidden>没有匹配的标题</p>
+    </nav>
+  </section>
 
   <div class="sidebar-foot">
     <div class="progress-row"><span>阅读进度</span><span id="progressLabel">0%</span></div>
@@ -71,6 +91,9 @@
     <div class="topbar-right">
       <span class="top-readout" id="topReadout">{{CHARS}} 字符 · 约 {{MINUTES}} 分钟</span>
       <span class="topbar-divider" aria-hidden="true"></span>
+      <button type="button" class="icon-btn" id="openFolderTop" title="打开文件夹" aria-label="打开文件夹">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4l1.6 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
+      </button>
       <button type="button" class="icon-btn" id="searchBtn" title="搜索 (Ctrl/Cmd + F)" aria-label="搜索">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5"/><path d="M12.5 12.5L17 17"/></svg>
       </button>

@@ -96,4 +96,9 @@ PLIST
 # without claiming a developer identity.
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
+ZIP="$ROOT/dist/行间-$VERSION-macos-arm64.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+
 echo "Built $APP"
+echo "Built $ZIP"
