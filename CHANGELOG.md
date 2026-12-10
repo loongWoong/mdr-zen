@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Document tabs.** A file can be opened in a new tab from the sidebar's
+  context menu. Tabs switch, close (button or middle click) and keep their own
+  scroll position, outline and layout; an already-open document is focused
+  instead of opened twice.
+- **Paged column preview.** `双栏预览 / 三栏预览` lay one document out as
+  full-height columns that continue from the previous column's tail. Vertical
+  wheel, `Space`/`PgDn` and `j`/`k` page one screen to the right, so several
+  pages are readable at once. The toolbar's column button cycles 1 → 2 → 3 → 1.
+- **Side-by-side comparison.** `与当前文档左右对比` renders two documents in
+  two independently scrolling panes. Clicking a pane focuses its outline,
+  progress and title; `退出对比` returns to the single-document view. A tab's
+  context menu can compare any two open tabs.
+
+### Changed
+
+- Each open document keeps its own file watch, so live reload only re-renders
+  the tab whose file changed.
+- The page metadata now carries the document's full path for the tab layer,
+  while the displayed path stays shortened.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added

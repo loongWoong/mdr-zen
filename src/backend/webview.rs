@@ -38,6 +38,14 @@ enum UserEvent {
     OpenFolderAt(PathBuf),
     /// Select a document from the sidebar's file list.
     OpenFile(PathBuf),
+    /// Open a document in a new tab, keeping the current one.
+    OpenFileNewTab(PathBuf),
+    /// Open a document with two or three columns of paged preview.
+    OpenFileColumns(PathBuf, u8),
+    /// The page switched to an already open tab.
+    ActivateTab(PathBuf),
+    /// The page closed one of its tabs.
+    CloseTab(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +53,10 @@ enum IpcCommand {
     Quit,
     OpenFolder,
     OpenFile(PathBuf),
+    OpenFileNewTab(PathBuf),
+    OpenFileColumns(PathBuf, u8),
+    ActivateTab(PathBuf),
+    CloseTab(PathBuf),
 }
 
 /// Resolve a CLI argument that may be a file or a directory. A directory opens
@@ -219,12 +231,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let _ = menu.append(&edit_menu);
 
     let mut window_builder = WindowBuilder::new()
-        .with_title(format!(
-            "行间 · {}",
-            canonical_file
-                .file_name()
-                .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
-        ))
+        .with_title(window_title_for(&canonical_file))
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 880.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(920.0, 620.0))
         .with_window_icon(Some(
@@ -263,6 +270,18 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(IpcCommand::OpenFile(path)) => {
                 let _ = file_proxy.send_event(UserEvent::OpenFile(path));
+            }
+            Some(IpcCommand::OpenFileNewTab(path)) => {
+                let _ = file_proxy.send_event(UserEvent::OpenFileNewTab(path));
+            }
+            Some(IpcCommand::OpenFileColumns(path, columns)) => {
+                let _ = file_proxy.send_event(UserEvent::OpenFileColumns(path, columns));
+            }
+            Some(IpcCommand::ActivateTab(path)) => {
+                let _ = file_proxy.send_event(UserEvent::ActivateTab(path));
+            }
+            Some(IpcCommand::CloseTab(path)) => {
+                let _ = file_proxy.send_event(UserEvent::CloseTab(path));
             }
             None => {}
         };
@@ -325,28 +344,42 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .with_navigation_handler(navigation_handler)
         .build(&window)?;
 
-    let mut watch = watch;
-    let mut watched_file = canonical_file;
-    let mut base_dir = base_dir;
-    let mut folder = folder;
+    // Every document open in a tab keeps its own watch, so a live reload only
+    // re-renders the tab whose file changed.
+    let mut tabs: Vec<OpenTab> = vec![OpenTab {
+        path: canonical_file,
+        base_dir,
+        folder,
+        watch: Some(watch),
+    }];
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        // Check for file changes
-        if watch.changes().try_recv().is_ok() {
-            while watch.changes().try_recv().is_ok() {}
-            if let Ok(content) = std::fs::read_to_string(&watched_file) {
-                if let Some(folder) = folder.as_mut() {
-                    folder.refresh();
+        // Check every open document for changes.
+        for tab in &mut tabs {
+            let mut changed = false;
+            if let Some(watch) = tab.watch.as_ref() {
+                while watch.changes().try_recv().is_ok() {
+                    changed = true;
                 }
-                let _ = webview.evaluate_script(&document_swap_script_in_folder(
-                    &content,
-                    &base_dir,
-                    Some(&watched_file),
-                    folder.as_ref(),
-                ));
             }
+            if !changed {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&tab.path) else {
+                continue;
+            };
+            if let Some(folder) = tab.folder.as_mut() {
+                folder.refresh();
+            }
+            let payload = tab_payload(
+                &content,
+                &tab.base_dir,
+                Some(&tab.path),
+                tab.folder.as_ref(),
+            );
+            let _ = webview.evaluate_script(&update_tab_script(&payload));
         }
 
         match event {
@@ -373,11 +406,43 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(path) = std::fs::canonicalize(&path) else {
                     return;
                 };
-                let inside = folder.as_ref().is_none_or(|folder| folder.contains(&path));
-                if path.is_file() && is_markdown_extension(&path) && inside {
-                    let _ = open_proxy.send_event(UserEvent::OpenDocument(path));
-                } else {
-                    vlog!("refused file-list path: {}", path.display());
+                open_in_active_tab(&mut tabs, &current_doc, &window, &webview, &path, true);
+            }
+            Event::UserEvent(UserEvent::OpenDocument(path)) => {
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                open_in_active_tab(&mut tabs, &current_doc, &window, &webview, &path, false);
+            }
+            Event::UserEvent(UserEvent::OpenFileNewTab(path)) => {
+                let Ok(path) = std::fs::canonicalize(&path) else {
+                    return;
+                };
+                open_in_new_tab(&mut tabs, &current_doc, &window, &webview, &path, 1, true);
+            }
+            Event::UserEvent(UserEvent::OpenFileColumns(path, columns)) => {
+                let Ok(path) = std::fs::canonicalize(&path) else {
+                    return;
+                };
+                open_in_new_tab(
+                    &mut tabs,
+                    &current_doc,
+                    &window,
+                    &webview,
+                    &path,
+                    columns,
+                    true,
+                );
+            }
+            Event::UserEvent(UserEvent::ActivateTab(path)) => {
+                if tabs.iter().any(|tab| tab.path == path) {
+                    set_active_path(&current_doc, &path);
+                    set_window_title(&window, &path);
+                }
+            }
+            Event::UserEvent(UserEvent::CloseTab(path)) => {
+                // The page keeps at least one tab; dropping the entry also
+                // drops that document's watch.
+                if tabs.len() > 1 {
+                    tabs.retain(|tab| tab.path != path);
                 }
             }
             Event::UserEvent(UserEvent::OpenFolder) => {
@@ -389,26 +454,18 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match render_folder_start(&dir) {
                     Ok((first, page, new_folder)) => {
-                        let new_base = first
-                            .parent()
-                            .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
                         arm_internal_page_load(&internal_page_load);
                         let _ = webview.load_html(&page);
-                        base_dir = new_base;
-                        watched_file.clone_from(&first);
-                        folder = Some(new_folder);
-                        if let Ok(new_watch) = crate::core::watcher::watch_file(&first) {
-                            watch = new_watch;
-                        }
-                        if let Ok(mut doc) = current_doc.lock() {
-                            doc.clone_from(&first);
-                        }
-                        window.set_title(&format!(
-                            "行间 · {}",
-                            first
-                                .file_name()
-                                .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
-                        ));
+                        let new_base = crate::core::document_base_dir(&first);
+                        let new_watch = crate::core::watcher::watch_file(&first).ok();
+                        tabs = vec![OpenTab {
+                            path: first.clone(),
+                            base_dir: new_base,
+                            folder: Some(new_folder),
+                            watch: new_watch,
+                        }];
+                        set_active_path(&current_doc, &first);
+                        set_window_title(&window, &first);
                     }
                     Err(error) => {
                         let _ = webview.evaluate_script(&notify_script(&error.to_string()));
@@ -417,115 +474,247 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::OpenFolderAt(dir)) => match render_folder_start(&dir) {
                 Ok((first, page, new_folder)) => {
-                    let new_base = first
-                        .parent()
-                        .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
                     arm_internal_page_load(&internal_page_load);
                     let _ = webview.load_html(&page);
-                    base_dir = new_base;
-                    watched_file.clone_from(&first);
-                    folder = Some(new_folder);
-                    if let Ok(new_watch) = crate::core::watcher::watch_file(&first) {
-                        watch = new_watch;
-                    }
-                    if let Ok(mut doc) = current_doc.lock() {
-                        doc.clone_from(&first);
-                    }
-                    window.set_title(&format!(
-                        "行间 · {}",
-                        first
-                            .file_name()
-                            .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
-                    ));
+                    let new_base = crate::core::document_base_dir(&first);
+                    let new_watch = crate::core::watcher::watch_file(&first).ok();
+                    tabs = vec![OpenTab {
+                        path: first.clone(),
+                        base_dir: new_base,
+                        folder: Some(new_folder),
+                        watch: new_watch,
+                    }];
+                    set_active_path(&current_doc, &first);
+                    set_window_title(&window, &first);
                 }
                 Err(error) => {
                     let _ = webview.evaluate_script(&notify_script(&error.to_string()));
                 }
             },
-            Event::UserEvent(UserEvent::OpenDocument(path)) => {
-                // Reuse the live-reload machinery: the page stays the same, only
-                // its content and table of contents are replaced.
-                let path = std::fs::canonicalize(&path).unwrap_or(path);
-                let Ok(content) = std::fs::read_to_string(&path) else {
-                    vlog!("cannot open linked document: {}", path.display());
-                    return;
-                };
-                let new_base = path
-                    .parent()
-                    .map_or_else(|| base_dir.clone(), std::path::Path::to_path_buf);
-                if let Some(current) = folder.as_mut() {
-                    if current.contains(&path) {
-                        current.refresh();
-                    } else {
-                        folder = Some(FolderContext::for_file(&path));
-                    }
-                } else {
-                    folder = Some(FolderContext::for_file(&path));
-                }
-                // Unlike a live reload, opening another document starts at the
-                // top of the page.
-                let js = format!(
-                    "{} window.scrollTo(0, 0);",
-                    document_swap_script_in_folder(
-                        &content,
-                        &new_base,
-                        Some(&path),
-                        folder.as_ref()
-                    )
-                );
-                let _ = webview.evaluate_script(&js);
-
-                base_dir = new_base;
-                watched_file.clone_from(&path);
-                // Assigning drops the watch on the document being left, so
-                // following links does not accumulate one watcher per document.
-                if let Ok(new_watch) = crate::core::watcher::watch_file(&path) {
-                    watch = new_watch;
-                }
-                if let Ok(mut doc) = current_doc.lock() {
-                    doc.clone_from(&path);
-                }
-                window.set_title(&format!(
-                    "行间 · {}",
-                    path.file_name()
-                        .map_or_else(|| "Markdown".into(), |n| n.to_string_lossy())
-                ));
-            }
             _ => {}
         }
     });
 }
 
-/// The script that swaps the document shown by the page, used both by live
-/// reload and by following a link to another Markdown file.
-fn document_swap_script(markdown: &str, base_dir: &Path) -> String {
-    document_swap_script_for(markdown, base_dir, None)
+/// A document the page shows in one of its tabs, and the file watch that keeps
+/// it live. Dropping the value stops the watch.
+struct OpenTab {
+    path: PathBuf,
+    base_dir: PathBuf,
+    folder: Option<FolderContext>,
+    watch: Option<crate::core::watcher::Watch>,
 }
 
-/// The same swap with the document path, so the chrome's file name, path,
-/// character count and title follow a link to another Markdown file.
-fn document_swap_script_for(markdown: &str, base_dir: &Path, path: Option<&Path>) -> String {
-    document_swap_script_in_folder(markdown, base_dir, path, None)
+impl OpenTab {
+    fn open(path: PathBuf, folder: Option<FolderContext>) -> Self {
+        let base_dir = crate::core::document_base_dir(&path);
+        let watch = crate::core::watcher::watch_file(&path).ok();
+        Self {
+            path,
+            base_dir,
+            folder,
+            watch,
+        }
+    }
 }
 
-fn document_swap_script_in_folder(
+/// The tab whose document is on screen, found by path rather than by index so
+/// the page and the native side cannot drift apart when tabs are reordered.
+fn active_tab_index(tabs: &[OpenTab], path: &Path) -> Option<usize> {
+    tabs.iter().position(|tab| tab.path == path)
+}
+
+fn set_active_path(current_doc: &Arc<Mutex<PathBuf>>, path: &Path) {
+    if let Ok(mut doc) = current_doc.lock() {
+        doc.clone_from(&path.to_path_buf());
+    }
+}
+
+fn window_title_for(path: &Path) -> String {
+    format!(
+        "行间 · {}",
+        path.file_name()
+            .map_or_else(|| "Markdown".into(), |name| name.to_string_lossy())
+    )
+}
+
+fn set_window_title(window: &tao::window::Window, path: &Path) {
+    window.set_title(&window_title_for(path));
+}
+
+/// The folder a tab should show: reuse the current one when the document is
+/// inside it, otherwise build the sibling list around the document's directory.
+fn folder_for_document(path: &Path, current: Option<&FolderContext>) -> Option<FolderContext> {
+    match current {
+        Some(folder) if folder.contains(path) => Some(folder.clone()),
+        _ => Some(FolderContext::for_file(path)),
+    }
+}
+
+fn payload_for_file(path: &Path, folder: Option<&FolderContext>) -> Option<serde_json::Value> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let base_dir = crate::core::document_base_dir(path);
+    Some(tab_payload(&content, &base_dir, Some(path), folder))
+}
+
+/// Load a document into the tab on screen, replacing what it showed.
+fn open_in_active_tab(
+    tabs: &mut [OpenTab],
+    current_doc: &Arc<Mutex<PathBuf>>,
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    path: &Path,
+    require_folder: bool,
+) {
+    if !path.is_file() || !is_markdown_extension(path) {
+        return;
+    }
+    let active = current_doc
+        .lock()
+        .map_or_else(|_| PathBuf::new(), |doc| doc.clone());
+    let Some(index) = active_tab_index(tabs, &active) else {
+        return;
+    };
+    if path == active.as_path() {
+        return;
+    }
+    if tabs.iter().any(|tab| tab.path == path) {
+        let _ = webview.evaluate_script(&activate_tab_script(path));
+        set_active_path(current_doc, path);
+        set_window_title(window, path);
+        return;
+    }
+    if require_folder {
+        let allowed = tabs[index]
+            .folder
+            .as_ref()
+            .is_none_or(|folder| folder.contains(path));
+        if !allowed {
+            vlog!("refused file-list path: {}", path.display());
+            return;
+        }
+    }
+    let folder = folder_for_document(path, tabs[index].folder.as_ref());
+    let Some(payload) = payload_for_file(path, folder.as_ref()) else {
+        vlog!("cannot read document: {}", path.display());
+        return;
+    };
+    tabs[index] = OpenTab::open(path.to_path_buf(), folder);
+    let _ = webview.evaluate_script(&replace_active_tab_script(&payload));
+    set_active_path(current_doc, path);
+    set_window_title(window, path);
+}
+
+/// Open a document in a new tab, or bring its existing tab forward.
+fn open_in_new_tab(
+    tabs: &mut Vec<OpenTab>,
+    current_doc: &Arc<Mutex<PathBuf>>,
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    path: &Path,
+    columns: u8,
+    require_folder: bool,
+) {
+    if !path.is_file() || !is_markdown_extension(path) {
+        return;
+    }
+    if tabs.iter().any(|tab| tab.path == path) {
+        let _ = webview.evaluate_script(&activate_tab_script(path));
+        if columns > 1 {
+            let _ = webview.evaluate_script(&set_tab_columns_script(path, columns));
+        }
+        set_active_path(current_doc, path);
+        set_window_title(window, path);
+        return;
+    }
+    let active = current_doc
+        .lock()
+        .map_or_else(|_| PathBuf::new(), |doc| doc.clone());
+    let current_folder =
+        active_tab_index(tabs, &active).and_then(|index| tabs[index].folder.clone());
+    if require_folder {
+        let allowed = current_folder
+            .as_ref()
+            .is_none_or(|folder| folder.contains(path));
+        if !allowed {
+            vlog!("refused file-list path: {}", path.display());
+            return;
+        }
+    }
+    let folder = folder_for_document(path, current_folder.as_ref());
+    let Some(payload) = payload_for_file(path, folder.as_ref()) else {
+        vlog!("cannot read document: {}", path.display());
+        return;
+    };
+    tabs.push(OpenTab::open(path.to_path_buf(), folder));
+    let _ = webview.evaluate_script(&add_tab_script(&payload, columns, true));
+    set_active_path(current_doc, path);
+    set_window_title(window, path);
+}
+
+/// Load another document into the active tab, keeping its columns and scroll
+/// state. The fallback covers a page whose tab layer failed to start.
+fn replace_active_tab_script(payload: &serde_json::Value) -> String {
+    let payload = payload.to_string();
+    format!(
+        "(function(){{var p={payload};if(window.mdrTabs){{window.mdrTabs.replaceActive(p);}}else{{var c=document.querySelector('.content');if(c)c.innerHTML=p.content;var t=document.querySelector('#tocList');if(t)t.innerHTML=p.toc;if(window.mdrOnContentChange)window.mdrOnContentChange(p.meta);if(window.addCopyButtons)window.addCopyButtons();}}}})();"
+    )
+}
+
+/// Render one document for a tab: the article markup, the table of contents,
+/// and the chrome metadata. Shared by the first page, a new tab and a live
+/// reload.
+fn tab_payload(
     markdown: &str,
     base_dir: &Path,
     path: Option<&Path>,
     folder: Option<&FolderContext>,
-) -> String {
+) -> serde_json::Value {
     let body = resolve_local_images_async(
         &expand_remote_image_links_async(&parse_markdown(markdown)),
         base_dir,
     );
     let toc_entries = toc::extract_toc(markdown);
     let parts = render_content(&body, &toc_entries, path, folder);
-    let content = serde_json::to_string(&parts.content).unwrap_or_default();
-    let toc = serde_json::to_string(&parts.toc).unwrap_or_default();
-    let meta = parts.info.meta_json();
+    serde_json::json!({
+        "meta": parts.info.meta_value(),
+        "content": parts.content,
+        "toc": parts.toc,
+    })
+}
+
+/// Add a document as a new tab. `columns` is 1, 2 or 3; the page falls back to
+/// swapping the active document when the tab layer is unavailable.
+fn add_tab_script(payload: &serde_json::Value, columns: u8, activate: bool) -> String {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("columns".to_string(), serde_json::json!(columns));
+        object.insert("activate".to_string(), serde_json::json!(activate));
+    }
+    let payload = payload.to_string();
     format!(
-        "(function(){{var c=document.querySelector('.content');if(c)c.innerHTML={content};var t=document.querySelector('#tocList');if(t)t.innerHTML={toc};if(window.mdrOnContentChange)window.mdrOnContentChange({meta});if(window.addCopyButtons)window.addCopyButtons();}})();"
+        "(function(){{var p={payload};if(window.mdrTabs){{window.mdrTabs.add(p);}}else{{var c=document.querySelector('.content');if(c)c.innerHTML=p.content;if(window.mdrOnContentChange)window.mdrOnContentChange(p.meta);}}}})();"
     )
+}
+
+/// Replace one tab's content after its file changed on disk.
+fn update_tab_script(payload: &serde_json::Value) -> String {
+    let payload = payload.to_string();
+    format!(
+        "(function(){{var p={payload};if(window.mdrTabs){{window.mdrTabs.update(p);}}else{{var c=document.querySelector('.content');if(c)c.innerHTML=p.content;if(window.mdrOnContentChange)window.mdrOnContentChange(p.meta);}}}})();"
+    )
+}
+
+fn activate_tab_script(path: &Path) -> String {
+    let path =
+        serde_json::to_string(&path.to_string_lossy()).unwrap_or_else(|_| "\"\"".to_string());
+    format!("(function(){{if(window.mdrTabs)window.mdrTabs.activate({path});}})();")
+}
+
+fn set_tab_columns_script(path: &Path, columns: u8) -> String {
+    let path =
+        serde_json::to_string(&path.to_string_lossy()).unwrap_or_else(|_| "\"\"".to_string());
+    format!("(function(){{if(window.mdrTabs)window.mdrTabs.setColumns({path},{columns});}})();")
 }
 
 /// The script that scrolls to a heading, for `#anchor` links the navigation
@@ -874,6 +1063,10 @@ const PAGE_TEMPLATE: &str = include_str!("../../assets/page.html");
 const READER_CSS: &str = include_str!("../../assets/reader.css");
 const READER_JS: &str = include_str!("../../assets/reader.js");
 
+/// The tab strip, present only in the window: an exported document is a single
+/// self-contained file and has no tabs to switch between.
+const TAB_BAR_HTML: &str = r#"<nav class="tabbar" id="tabbar" aria-label="打开的文档"><div class="tab-scroll" id="tabList" role="tablist"></div></nav>"#;
+
 /// GitHub light/dark syntax highlight themes combined with prefers-color-scheme media queries.
 const HIGHLIGHT_CSS: &str = concat!(
     "pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5px}",
@@ -1199,6 +1392,8 @@ struct PageInfo {
     file_name: String,
     dir: String,
     path: String,
+    /// The document's path on disk, unshortened: tabs are keyed by it.
+    file_path: String,
     title: String,
     chars: usize,
     minutes: usize,
@@ -1213,12 +1408,13 @@ impl PageInfo {
         } else {
             chars.div_ceil(450).max(1)
         };
-        let (file_name, dir, path) = path.map_or_else(
+        let (file_name, dir, path, file_path) = path.map_or_else(
             || {
                 (
                     "Markdown".to_string(),
                     "本地文档".to_string(),
                     "Markdown".to_string(),
+                    String::new(),
                 )
             },
             |file| {
@@ -1228,7 +1424,8 @@ impl PageInfo {
                 );
                 let parent = file.parent().unwrap_or_else(|| Path::new(""));
                 let dir = shorten_home(parent);
-                (name, dir, shorten_home(file))
+                let full = file.to_string_lossy().into_owned();
+                (name, dir, shorten_home(file), full)
             },
         );
         let title = file_name
@@ -1256,6 +1453,7 @@ impl PageInfo {
             file_name,
             dir,
             path,
+            file_path,
             title,
             chars,
             minutes,
@@ -1275,7 +1473,7 @@ impl PageInfo {
         }
     }
 
-    fn meta_json(&self) -> String {
+    fn meta_value(&self) -> serde_json::Value {
         let folder = self.folder.as_ref().map(|folder| {
             serde_json::json!({
                 "label": folder.label,
@@ -1293,12 +1491,16 @@ impl PageInfo {
             "fileName": self.file_name,
             "dir": self.dir,
             "path": self.path,
+            "filePath": self.file_path,
             "title": self.title,
             "charsLabel": self.chars_label(),
             "readLabel": self.read_label(),
             "folder": folder,
         })
-        .to_string()
+    }
+
+    fn meta_json(&self) -> String {
+        self.meta_value().to_string()
     }
 }
 
@@ -1390,7 +1592,8 @@ fn render_content(
     let full_path = escape_attr(&info.path);
 
     let content = format!(
-        r#"<header class="doc-head">
+        r#"<div class="doc-body">
+<header class="doc-head">
   <div class="doc-kicker"><span class="kick-dot"></span><span>MARKDOWN READER</span><span class="kick-sep">/</span><span class="kick-alt">长文阅读</span></div>
   <h1 id="{hero_id}" class="doc-title">{title_html}</h1>
   <div class="doc-meta"><span class="meta-item">{file}</span><span class="meta-dot"></span><span class="meta-item">{chars}</span><span class="meta-dot"></span><span class="meta-item">{read}</span><span class="meta-dot"></span><span class="meta-item meta-path" title="{full_path}">{dir}</span></div>
@@ -1399,7 +1602,8 @@ fn render_content(
 <div class="markdown-body">
 {rest}
 </div>
-<footer class="doc-end"><span class="end-mark">◆</span><span>读毕 · END</span><span class="end-rule"></span></footer>"#
+<footer class="doc-end"><span class="end-mark">◆</span><span>读毕 · END</span><span class="end-rule"></span></footer>
+</div>"#
     );
 
     RenderedContent {
@@ -1555,6 +1759,7 @@ fn build_page_for(
         .replace("{{CONNECT_SRC}}", connect_src)
         .replace("{{IMG_SRC}}", img_src)
         .replace("{{PAGE_TITLE}}", &page_title)
+        .replace("{{TAB_BAR}}", if async_images { TAB_BAR_HTML } else { "" })
         .replace("{{CSS}}", &css)
         .replace("{{FILES_ACTIVE}}", files_active)
         .replace("{{OUTLINE_ACTIVE}}", outline_active)
@@ -1645,13 +1850,30 @@ fn parse_ipc_command(message: &str) -> Option<IpcCommand> {
         return Some(IpcCommand::OpenFolder);
     }
     let value: serde_json::Value = serde_json::from_str(message).ok()?;
-    if value.get("cmd").and_then(serde_json::Value::as_str) == Some("open-file") {
-        let path = value.get("path").and_then(serde_json::Value::as_str)?;
-        if !path.is_empty() {
-            return Some(IpcCommand::OpenFile(PathBuf::from(path)));
-        }
+    let command = value.get("cmd").and_then(serde_json::Value::as_str)?;
+    let path = value.get("path").and_then(serde_json::Value::as_str)?;
+    if path.is_empty() {
+        return None;
     }
-    None
+    let path = PathBuf::from(path);
+    match command {
+        "open-file" => Some(IpcCommand::OpenFile(path)),
+        "open-file-tab" => Some(IpcCommand::OpenFileNewTab(path)),
+        "open-file-columns" => {
+            let columns = value
+                .get("cols")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(2)
+                .clamp(2, 3);
+            Some(IpcCommand::OpenFileColumns(
+                path,
+                u8::try_from(columns).unwrap_or(2),
+            ))
+        }
+        "activate-tab" => Some(IpcCommand::ActivateTab(path)),
+        "close-tab" => Some(IpcCommand::CloseTab(path)),
+        _ => None,
+    }
 }
 
 fn notify_script(message: &str) -> String {
@@ -1925,12 +2147,34 @@ const KEYBOARD_JS: &str = r"
         searchNext: function() { if (window.searchNav) window.searchNav(1); },
         searchPrev: function() { if (window.searchNav) window.searchNav(-1); },
         closeOverlays: closeOverlays,
-        scrollDown: function() { window.scrollBy(0, 80); },
-        scrollUp: function() { window.scrollBy(0, -80); },
-        pageDown: function() { window.scrollBy(0, window.innerHeight * 0.9); },
-        pageUp: function() { window.scrollBy(0, -window.innerHeight * 0.9); },
-        goTop: function() { window.scrollTo(0, 0); },
-        goBottom: function() { window.scrollTo(0, scroller().scrollHeight); },
+        scrollDown: function() {
+            if (window.mdrUI && window.mdrUI.isSplit() && window.mdrUI.scrollFocused(80)) return;
+            if (window.mdrUI && window.mdrUI.isColumnMode()) { window.mdrUI.pageColumns(1); return; }
+            window.scrollBy(0, 80);
+        },
+        scrollUp: function() {
+            if (window.mdrUI && window.mdrUI.isSplit() && window.mdrUI.scrollFocused(-80)) return;
+            if (window.mdrUI && window.mdrUI.isColumnMode()) { window.mdrUI.pageColumns(-1); return; }
+            window.scrollBy(0, -80);
+        },
+        pageDown: function() {
+            if (window.mdrUI && window.mdrUI.isSplit() && window.mdrUI.scrollFocused(window.innerHeight * 0.9)) return;
+            if (window.mdrUI && window.mdrUI.isColumnMode()) { window.mdrUI.pageColumns(1); return; }
+            window.scrollBy(0, window.innerHeight * 0.9);
+        },
+        pageUp: function() {
+            if (window.mdrUI && window.mdrUI.isSplit() && window.mdrUI.scrollFocused(-window.innerHeight * 0.9)) return;
+            if (window.mdrUI && window.mdrUI.isColumnMode()) { window.mdrUI.pageColumns(-1); return; }
+            window.scrollBy(0, -window.innerHeight * 0.9);
+        },
+        goTop: function() {
+            if (window.mdrUI) { window.mdrUI.scrollToTopEdge(); return; }
+            window.scrollTo(0, 0);
+        },
+        goBottom: function() {
+            if (window.mdrUI) { window.mdrUI.scrollToBottomEdge(); return; }
+            window.scrollTo(0, scroller().scrollHeight);
+        },
         zoomIn: function() { if (zoomIdx < ZOOM_STEPS.length - 1) { zoomIdx++; applyZoom(); } },
         zoomOut: function() { if (zoomIdx > 0) { zoomIdx--; applyZoom(); } },
         zoomReset: function() { zoomIdx = DEFAULT_ZOOM; applyZoom(); },
@@ -2946,7 +3190,12 @@ mod tests {
     fn a_reload_puts_the_copy_buttons_back() {
         // The swap replaces `.content`, which throws the buttons away with it.
         let dir = tempfile::tempdir().unwrap();
-        let js = document_swap_script("```sh\ncargo build\n```\n", dir.path());
+        let js = replace_active_tab_script(&tab_payload(
+            "```sh\ncargo build\n```\n",
+            dir.path(),
+            None,
+            None,
+        ));
         assert!(
             js.contains("addCopyButtons"),
             "live reload should restore them: {js}"
@@ -3190,7 +3439,65 @@ mod tests {
                 "/tmp/文档 with space.md"
             )))
         );
+        let new_tab = serde_json::json!({
+            "cmd": "open-file-tab",
+            "path": "/tmp/second.md",
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&new_tab),
+            Some(IpcCommand::OpenFileNewTab(PathBuf::from("/tmp/second.md")))
+        );
+        let columns = serde_json::json!({
+            "cmd": "open-file-columns",
+            "path": "/tmp/third.md",
+            "cols": 3,
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&columns),
+            Some(IpcCommand::OpenFileColumns(
+                PathBuf::from("/tmp/third.md"),
+                3
+            ))
+        );
+        // A page cannot ask for more than the three layouts mdr implements.
+        let too_many = serde_json::json!({
+            "cmd": "open-file-columns",
+            "path": "/tmp/third.md",
+            "cols": 9,
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&too_many),
+            Some(IpcCommand::OpenFileColumns(
+                PathBuf::from("/tmp/third.md"),
+                3
+            ))
+        );
+        let activate = serde_json::json!({
+            "cmd": "activate-tab",
+            "path": "/tmp/first.md",
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&activate),
+            Some(IpcCommand::ActivateTab(PathBuf::from("/tmp/first.md")))
+        );
+        let close = serde_json::json!({
+            "cmd": "close-tab",
+            "path": "/tmp/first.md",
+        })
+        .to_string();
+        assert_eq!(
+            parse_ipc_command(&close),
+            Some(IpcCommand::CloseTab(PathBuf::from("/tmp/first.md")))
+        );
         assert_eq!(parse_ipc_command("{\"cmd\":\"open-file\"}"), None);
+        assert_eq!(
+            parse_ipc_command("{\"cmd\":\"open-file\",\"path\":\"\"}"),
+            None
+        );
         assert_eq!(parse_ipc_command("nonsense"), None);
     }
 
@@ -3211,9 +3518,20 @@ mod tests {
             Some(&folder),
         );
         assert!(page.contains("sidebar-tabs"), "{page}");
+        assert!(page.contains(r#"id="tabbar""#), "{page}");
+        assert!(page.contains(r#""filePath""#), "{page}");
         assert!(page.contains(r#""defaultView":"files""#), "{page}");
         assert!(page.contains(r#""rel":"one.md""#), "{page}");
         assert!(page.contains(r#""rel":"two.md""#), "{page}");
+    }
+
+    #[test]
+    fn an_exported_page_has_no_tab_strip() {
+        // Export is one self-contained file: there is no second document to
+        // switch to, and no IPC channel to open one.
+        let page = build_html("<p>hi</p>", &[]);
+        assert!(!page.contains(r#"id="tabbar""#), "{page}");
+        assert!(!page.contains(r#"<nav class="tabbar""#), "{page}");
     }
 
     #[test]
@@ -3395,10 +3713,50 @@ mod tests {
     #[test]
     fn the_live_reload_script_carries_sanitised_html() {
         let dir = std::env::temp_dir();
-        let js = document_swap_script("<script>alert(1)</script>\n\n# Title\n", &dir);
+        let js = replace_active_tab_script(&tab_payload(
+            "<script>alert(1)</script>\n\n# Title\n",
+            &dir,
+            None,
+            None,
+        ));
         assert!(!js.contains("alert(1)"), "{js}");
         assert!(js.contains("Title"), "{js}");
-        assert!(js.contains(".content"), "{js}");
+        assert!(js.contains("mdrTabs.replaceActive"), "{js}");
+        assert!(js.contains(".content"), "the fallback keeps working: {js}");
+    }
+
+    #[test]
+    fn a_new_tab_script_carries_the_layout_and_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "# Hello\n").unwrap();
+        let payload = tab_payload("# Hello\n", dir.path(), Some(&path), None);
+        let js = add_tab_script(&payload, 3, true);
+        assert!(js.contains("mdrTabs.add"), "{js}");
+        assert!(js.contains(r#""columns":3"#), "{js}");
+        assert!(js.contains(r#""activate":true"#), "{js}");
+        assert!(js.contains("Hello"), "{js}");
+        assert!(js.contains("filePath"), "{js}");
+    }
+
+    #[test]
+    fn an_update_goes_to_the_tab_that_owns_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "# Hello\n").unwrap();
+        let payload = tab_payload("# Hello\n", dir.path(), Some(&path), None);
+        let js = update_tab_script(&payload);
+        assert!(js.contains("mdrTabs.update"), "{js}");
+        assert!(js.contains("doc.md"), "{js}");
+    }
+
+    #[test]
+    fn a_column_switch_names_the_tab_and_the_layout() {
+        let path = PathBuf::from("/tmp/双栏 文档.md");
+        let js = set_tab_columns_script(&path, 2);
+        assert!(js.contains("setColumns"), "{js}");
+        assert!(js.contains("双栏 文档.md"), "{js}");
+        assert!(js.contains(",2)"), "{js}");
     }
 
     #[test]
