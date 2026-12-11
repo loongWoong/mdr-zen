@@ -87,7 +87,60 @@ cargo run --release --features egui-backend,tui-backend -- --backend gui demo/re
 
 ## macOS 应用
 
-`dist/行间.app` 是已打包的 macOS 应用（Apple Silicon，版本 0.9.0）；可直接分发的是 `dist/行间-0.9.0-macos-arm64.zip`。直接打开会进入演示文档；也可以通过 Finder 的「打开方式」或：
+`dist/行间.app` 是已打包的 macOS 应用（Apple Silicon，版本 0.9.0）；可直接分发的是 `dist/行间-0.9.0-macos-arm64.zip`。
+
+### 环境
+
+- macOS 12+
+- Xcode Command Line Tools：`xcode-select --install`
+- Rust 1.95+
+- 系统 WebKit（macOS 自带，无需安装）
+
+### Cargo 编译 / 打包命令
+
+在仓库根目录执行：
+
+```bash
+# 发布构建（与 scripts/package-macos.sh 使用的命令一致）
+cargo build --release --locked \
+  --no-default-features --features webview-backend
+
+# 构建产物
+./target/release/mdr demo/reading.md
+./target/release/mdr .
+```
+
+生成的可执行文件位于：
+
+```text
+target/release/mdr
+```
+
+默认特性本身只有 `webview-backend`，所以 `cargo build --release` 也可以；显式写出 feature 可以避免以后默认特性变化时误编译其他后端。
+
+安装到 `~/.cargo/bin`：
+
+```bash
+cargo install --path . --locked \
+  --no-default-features --features webview-backend
+
+mdr demo/reading.md
+```
+
+### 打包 .app / .zip
+
+```bash
+./scripts/package-macos.sh
+```
+
+脚本会调用上面的 Cargo 发布构建，然后生成：
+
+```text
+dist/行间.app
+dist/行间-0.9.0-macos-arm64.zip
+```
+
+`dist/行间.app` 可直接双击；也可以从终端打开：
 
 ```bash
 # 打开应用（演示文档）
@@ -96,9 +149,6 @@ open dist/行间.app
 # 用应用打开指定文档或文件夹
 open -a "$PWD/dist/行间.app" /path/to/note.md
 open -a "$PWD/dist/行间.app" /path/to/folder
-
-# 重新打包
-./scripts/package-macos.sh
 ```
 
 ## Windows 打包与安装
